@@ -23,10 +23,13 @@ dependencies = [
   "tzdata>=2025.1",
   "PyYAML>=6,<7",
   "packaging>=23",
+  "tokenizers>=0.21,<0.24",
+  "numpy>=1.26,<3",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
+local-embedding = ["torch>=2.6,<3", "transformers>=4.51,<5"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "backend/app/dify_plugins/tests"]
@@ -36,3 +39,4 @@ include = ["backend*"]
 
 [tool.setuptools.package-data]
 "backend.app.dify_plugins" = ["runner/Dockerfile", "runner/worker.py"]
+"backend.app.kb" = ["assets/*"]

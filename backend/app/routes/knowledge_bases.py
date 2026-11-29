@@ -1,21 +1,18 @@
+import asyncio
 import json
-import os
 import shutil
-import tempfile
-from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
-from pydantic import BaseModel, Field, field_validator
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from backend.app.db import database_connection
-from backend.app.knowledge_base import search_documents
-from backend.app.knowledge_documents import (
-    MAX_UPLOAD_BYTES,
-    DocumentParseError,
-    parse_document,
-    safe_storage_extension,
-)
+from backend.app.kb.storage import (document_response, get_state, original_path, publish_generation,
+                                    queue_document, save_original, update_settings)
+from backend.app.kb.retrieval import UnknownKnowledgeBase
+from backend.app.kb.types import ChunkSettings, SearchMode
+from backend.app.knowledge_documents import MAX_UPLOAD_BYTES, DocumentParseError, safe_storage_extension
 
 router = APIRouter(prefix="/api/knowledge-bases", tags=["knowledge bases"])
 MAX_DOCUMENTS_PER_BASE = 1000
@@ -24,314 +21,254 @@ MAX_DOCUMENTS_PER_BASE = 1000
 class KnowledgeBaseCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
-    @field_validator("name")
+    @field_validator('name')
     @classmethod
-    def name_not_blank(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("知识库名称不能为空")
-        return value
-
-
-class KnowledgeBasePatch(BaseModel):
-    name: str = Field(min_length=1, max_length=100)
-
-    @field_validator("name")
-    @classmethod
-    def name_not_blank(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("知识库名称不能为空")
-        return value
+    def name_not_blank(cls, value):
+        if not value.strip():
+            raise ValueError('知识库名称不能为空')
+        return value.strip()
 
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     limit: int = Field(default=5, ge=1, le=5)
+    mode: SearchMode = 'hybrid'
 
-    @field_validator("query")
+    @field_validator('query')
     @classmethod
-    def query_not_blank(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("搜索内容不能为空")
-        return value
+    def query_not_blank(cls, value):
+        if not value.strip():
+            raise ValueError('搜索内容不能为空')
+        return value.strip()
 
 
-def _document_response(row) -> dict:
-    return {
-        "id": row["id"],
-        "knowledge_base_id": row["knowledge_base_id"],
-        "filename": row["filename"],
-        "extension": row["extension"],
-        "char_count": row["char_count"],
-        "status": row["status"],
-        "error": row["error"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
+def _base(db, base_id):
+    row = db.execute('SELECT * FROM knowledge_bases WHERE id=?', (base_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, '知识库不存在')
+    return row
 
 
-def _knowledge_base_response(connection, row) -> dict:
-    counts = connection.execute(
-        "SELECT count(*) AS document_count, "
-        "sum(CASE WHEN status='ready' THEN 1 ELSE 0 END) AS ready_count, "
-        "sum(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count "
-        "FROM knowledge_documents WHERE knowledge_base_id=?",
-        (row["id"],),
-    ).fetchone()
-    return {
-        "id": row["id"],
-        "name": row["name"],
-        "document_count": counts["document_count"] or 0,
-        "ready_count": counts["ready_count"] or 0,
-        "failed_count": counts["failed_count"] or 0,
-        "status": "ready" if not counts["failed_count"] else "has_errors",
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
+def _doc(db, base_id, document_id):
+    row = db.execute('SELECT * FROM knowledge_documents WHERE knowledge_base_id=? AND id=?', (base_id, document_id)).fetchone()
+    if row is None:
+        raise HTTPException(404, '文档不存在')
+    return row
 
 
-def _stored_file_path(data_dir: Path, stored_path: str) -> Path | None:
-    if not stored_path:
-        return None
-    root = (data_dir / "knowledge-bases").resolve()
-    path = (data_dir / stored_path).resolve()
-    if root not in path.parents:
-        return None
-    return path
+def _base_response(db, row):
+    counts = db.execute("SELECT count(*) AS document_count, sum(status='ready' AND char_count>0) AS ready_count, "
+                        "sum(status='failed') AS failed_count FROM knowledge_documents WHERE knowledge_base_id=?", (row['id'],)).fetchone()
+    index = get_state(db, row['id'])
+    rebuild_error = db.execute("""SELECT j.error_code FROM kb_index_jobs j JOIN knowledge_documents d ON d.id=j.document_id
+        WHERE d.knowledge_base_id=? AND j.generation=? AND j.state='failed' LIMIT 1""", (row['id'], index['target_generation'])).fetchone()
+    return {**dict(row), **{key: value or 0 for key, value in dict(counts).items()},
+            'status': 'has_errors' if counts['failed_count'] else 'ready',
+            'settings': ChunkSettings.model_validate_json(index['settings_json']).model_dump(),
+            'active_generation': index['published_generation'], 'rebuilding': index['target_generation'] != index['published_generation'],
+            'index_error': rebuild_error[0] if rebuild_error else None}
 
 
-def _storage_directory(data_dir: Path, knowledge_base_id: str) -> Path:
-    root = data_dir / "knowledge-bases"
-    if root.is_symlink():
-        raise HTTPException(status_code=409, detail="知识库存储目录不能是符号链接")
-    directory = root / knowledge_base_id / "files"
-    directory.mkdir(parents=True, exist_ok=True)
-    if directory.is_symlink() or directory.parent.is_symlink():
-        raise HTTPException(status_code=409, detail="知识库存储目录不能是符号链接")
-    resolved_root = root.resolve()
-    if resolved_root not in directory.resolve().parents:
-        raise HTTPException(status_code=409, detail="知识库存储路径无效")
-    return directory
+@router.get('')
+def list_knowledge_bases(request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        return [_base_response(db, row) for row in db.execute('SELECT * FROM knowledge_bases ORDER BY updated_at DESC, name COLLATE NOCASE')]
 
 
-@router.get("")
-def list_knowledge_bases(request: Request) -> list[dict]:
-    with database_connection(request.app.state.database_path) as connection:
-        rows = connection.execute(
-            "SELECT * FROM knowledge_bases ORDER BY updated_at DESC, name COLLATE NOCASE"
-        ).fetchall()
-        return [_knowledge_base_response(connection, row) for row in rows]
+@router.post('', status_code=201)
+def create_knowledge_base(payload: KnowledgeBaseCreate, request: Request):
+    base_id = uuid4().hex
+    with database_connection(request.app.state.database_path) as db:
+        db.execute('INSERT INTO knowledge_bases(id,name) VALUES (?,?)', (base_id, payload.name))
+        db.execute('INSERT INTO kb_index_state(base_id) VALUES (?)', (base_id,))
+        return _base_response(db, _base(db, base_id))
 
 
-@router.post("", status_code=201)
-def create_knowledge_base(payload: KnowledgeBaseCreate, request: Request) -> dict:
-    knowledge_base_id = uuid4().hex
-    with database_connection(request.app.state.database_path) as connection:
-        connection.execute(
-            "INSERT INTO knowledge_bases(id,name) VALUES(?,?)",
-            (knowledge_base_id, payload.name),
-        )
-        row = connection.execute(
-            "SELECT * FROM knowledge_bases WHERE id=?", (knowledge_base_id,)
-        ).fetchone()
-        return _knowledge_base_response(connection, row)
+@router.get('/{knowledge_base_id}')
+def get_knowledge_base(knowledge_base_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        return _base_response(db, _base(db, knowledge_base_id))
 
 
-@router.get("/{knowledge_base_id}")
-def get_knowledge_base(knowledge_base_id: str, request: Request) -> dict:
-    with database_connection(request.app.state.database_path) as connection:
-        row = connection.execute(
-            "SELECT * FROM knowledge_bases WHERE id=?", (knowledge_base_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="知识库不存在")
-        return _knowledge_base_response(connection, row)
+@router.patch('/{knowledge_base_id}')
+def rename_knowledge_base(knowledge_base_id: str, payload: KnowledgeBaseCreate, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        db.execute('UPDATE knowledge_bases SET name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?', (payload.name, knowledge_base_id))
+        return _base_response(db, _base(db, knowledge_base_id))
 
 
-@router.patch("/{knowledge_base_id}")
-def rename_knowledge_base(
-    knowledge_base_id: str, payload: KnowledgeBasePatch, request: Request
-) -> dict:
-    with database_connection(request.app.state.database_path) as connection:
-        cursor = connection.execute(
-            "UPDATE knowledge_bases SET name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (payload.name, knowledge_base_id),
-        )
-        if cursor.rowcount == 0:
-            raise HTTPException(status_code=404, detail="知识库不存在")
-        row = connection.execute(
-            "SELECT * FROM knowledge_bases WHERE id=?", (knowledge_base_id,)
-        ).fetchone()
-        return _knowledge_base_response(connection, row)
+@router.patch('/{knowledge_base_id}/settings')
+async def patch_settings(knowledge_base_id: str, overrides: dict, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        _base(db, knowledge_base_id)
+        try:
+            _, rebuild = update_settings(db, knowledge_base_id, overrides)
+        except ValidationError as error:
+            raise HTTPException(422, error.errors(include_input=False, include_context=False)[0]['msg']) from None
+        result = _base_response(db, _base(db, knowledge_base_id))
+    if rebuild:
+        request.app.state.knowledge_indexer.schedule()
+    return {**result, 'rebuild': rebuild}
 
 
-@router.delete("/{knowledge_base_id}", status_code=204)
-def delete_knowledge_base(knowledge_base_id: str, request: Request) -> Response:
-    with database_connection(request.app.state.database_path) as connection:
-        row = connection.execute(
-            "SELECT id FROM knowledge_bases WHERE id=?", (knowledge_base_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="知识库不存在")
-        agents = []
-        for agent in connection.execute(
-            "SELECT name,selected_knowledge_bases_json FROM agents"
-        ).fetchall():
-            try:
-                selected = json.loads(agent["selected_knowledge_bases_json"] or "[]")
-            except (TypeError, json.JSONDecodeError):
-                selected = [knowledge_base_id]
-            if knowledge_base_id in selected:
-                agents.append(agent["name"])
+@router.delete('/{knowledge_base_id}', status_code=204)
+def delete_knowledge_base(knowledge_base_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        _base(db, knowledge_base_id)
+        agents = [row['name'] for row in db.execute('SELECT name,selected_knowledge_bases_json FROM agents')
+                  if knowledge_base_id in json.loads(row['selected_knowledge_bases_json'] or '[]')]
         if agents:
-            raise HTTPException(
-                status_code=409,
-                detail=f"知识库仍被以下 Agent 使用，请先解除授权：{', '.join(agents)}",
-            )
-        connection.execute("DELETE FROM knowledge_bases WHERE id=?", (knowledge_base_id,))
-    directory = request.app.state.data_dir / "knowledge-bases" / knowledge_base_id
-    if directory.is_dir() and not directory.is_symlink():
-        shutil.rmtree(directory, ignore_errors=True)
+            raise HTTPException(409, f"知识库仍被以下 Agent 使用，请先解除授权：{', '.join(agents)}")
+        paths = [original_path(request.app.state.data_dir, knowledge_base_id, row['stored_path'])
+                 for row in db.execute('SELECT stored_path FROM knowledge_documents WHERE knowledge_base_id=?', (knowledge_base_id,))]
+        db.execute('DELETE FROM knowledge_bases WHERE id=?', (knowledge_base_id,))
+    for path in paths:
+        if path:
+            path.unlink(missing_ok=True)
     return Response(status_code=204)
 
 
-@router.get("/{knowledge_base_id}/documents")
-def list_documents(knowledge_base_id: str, request: Request) -> list[dict]:
-    with database_connection(request.app.state.database_path) as connection:
-        exists = connection.execute(
-            "SELECT 1 FROM knowledge_bases WHERE id=?", (knowledge_base_id,)
-        ).fetchone()
-        if exists is None:
-            raise HTTPException(status_code=404, detail="知识库不存在")
-        rows = connection.execute(
-            "SELECT id,knowledge_base_id,filename,extension,char_count,status,error,created_at,updated_at "
-            "FROM knowledge_documents WHERE knowledge_base_id=? ORDER BY created_at DESC,rowid DESC",
-            (knowledge_base_id,),
-        ).fetchall()
-    return [_document_response(row) for row in rows]
+@router.get('/{knowledge_base_id}/documents')
+def list_documents(knowledge_base_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        _base(db, knowledge_base_id)
+        vector_ready = bool(get_state(db, knowledge_base_id)['published_space_id'])
+        return [document_response(row, vector_ready=vector_ready) for row in db.execute(
+            'SELECT * FROM knowledge_documents WHERE knowledge_base_id=? ORDER BY created_at DESC,rowid DESC', (knowledge_base_id,))]
 
 
-@router.post("/{knowledge_base_id}/documents", status_code=201)
-async def upload_documents(
-    knowledge_base_id: str, request: Request, files: list[UploadFile] = File(...)
-) -> list[dict]:
-    if not files:
-        raise HTTPException(status_code=422, detail="请选择要导入的文件")
-    with database_connection(request.app.state.database_path) as connection:
-        exists = connection.execute(
-            "SELECT 1 FROM knowledge_bases WHERE id=?", (knowledge_base_id,)
-        ).fetchone()
-        current_count = connection.execute(
-            "SELECT count(*) FROM knowledge_documents WHERE knowledge_base_id=?",
-            (knowledge_base_id,),
-        ).fetchone()[0]
-    if exists is None:
-        raise HTTPException(status_code=404, detail="知识库不存在")
-    if current_count + len(files) > MAX_DOCUMENTS_PER_BASE:
-        raise HTTPException(status_code=413, detail="每个知识库最多保存 1,000 个文件")
-
-    directory = _storage_directory(request.app.state.data_dir, knowledge_base_id)
-    uploaded_rows = []
-    for upload in files:
-        raw_filename = upload.filename or ""
-        if raw_filename != Path(raw_filename.replace("\\", "/")).name or ".." in raw_filename.replace("\\", "/").split("/"):
-            raise HTTPException(status_code=422, detail="文件名不能包含路径")
-        filename = raw_filename[:255]
-        document_id = uuid4().hex
-        extension = ""
-        error = None
-        content = await upload.read(MAX_UPLOAD_BYTES + 1)
-        if len(content) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="单个文件不能大于 20 MB")
+async def _read_upload(upload):
+    try:
+        name = upload.filename or ''
+        if not name or '/' in name or '\\' in name or '\x00' in name or len(name) > 255:
+            raise HTTPException(422, '文件名无效或包含路径')
         try:
-            extension = safe_storage_extension(filename)
-            extracted_text = parse_document(filename, content)
-            status_value = "ready"
-        except DocumentParseError as parse_error:
-            extracted_text = ""
-            status_value = "failed"
-            error = str(parse_error)
-            try:
-                extension = safe_storage_extension(filename)
-            except DocumentParseError:
-                extension = Path(filename).suffix.lower()[:20]
+            extension = safe_storage_extension(name)
+        except DocumentParseError as error:
+            raise HTTPException(422, str(error)) from None
+        data = await upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, '单个文件不能大于 20 MB')
+        return name, extension, data
+    finally:
+        await upload.close()
 
-        final_path = directory / f"{document_id}{extension}"
-        relative_path = f"knowledge-bases/{knowledge_base_id}/files/{final_path.name}" if status_value == "ready" else ""
-        try:
-            if status_value == "ready":
-                fd, temporary_name = tempfile.mkstemp(prefix=".upload-", dir=directory)
-                os.close(fd)
-                temporary_path = Path(temporary_name)
+
+@router.post('/{knowledge_base_id}/documents', status_code=201)
+async def upload_documents(knowledge_base_id: str, request: Request, files: list[UploadFile] = File(...)):
+    if not files or len(files) > MAX_DOCUMENTS_PER_BASE:
+        raise HTTPException(422, '请选择有效的导入文件')
+    state = request.app.state
+    uploaded = []
+    try:
+        for upload in files:
+            filename, extension, data = await _read_upload(upload)
+            document_id = uuid4().hex
+            with database_connection(state.database_path) as db:
+                db.execute('BEGIN IMMEDIATE')
+                _base(db, knowledge_base_id)
+                if db.execute('SELECT count(*) FROM knowledge_documents WHERE knowledge_base_id=?', (knowledge_base_id,)).fetchone()[0] >= MAX_DOCUMENTS_PER_BASE:
+                    raise HTTPException(413, '每个知识库最多保存 1,000 个文件')
+                path = None
                 try:
-                    temporary_path.write_bytes(content)
-                    os.replace(temporary_path, final_path)
-                finally:
-                    temporary_path.unlink(missing_ok=True)
-            with database_connection(request.app.state.database_path) as connection:
-                connection.execute(
-                    "INSERT INTO knowledge_documents(id,knowledge_base_id,filename,extension,stored_path,"
-                    "extracted_text,char_count,status,error) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (document_id, knowledge_base_id, filename, extension, relative_path,
-                     extracted_text, len(extracted_text), status_value, error),
-                )
-                connection.execute(
-                    "UPDATE knowledge_bases SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (knowledge_base_id,),
-                )
-                row = connection.execute(
-                    "SELECT id,knowledge_base_id,filename,extension,char_count,status,error,created_at,updated_at "
-                    "FROM knowledge_documents WHERE id=?", (document_id,),
-                ).fetchone()
-                uploaded_rows.append(_document_response(row))
-        except Exception:
-            final_path.unlink(missing_ok=True)
-            raise
-        finally:
-            await upload.close()
-    return uploaded_rows
+                    relative, path = save_original(state.data_dir, knowledge_base_id, document_id + extension, data)
+                    db.execute("INSERT INTO knowledge_documents(id,knowledge_base_id,filename,extension,stored_path,size_bytes,status) VALUES (?,?,?,?,?,?,'processing')",
+                               (document_id, knowledge_base_id, filename, extension, relative, len(data)))
+                    queue_document(db, knowledge_base_id, document_id, 1)
+                    db.execute('UPDATE knowledge_bases SET updated_at=CURRENT_TIMESTAMP WHERE id=?', (knowledge_base_id,))
+                    uploaded.append(document_response(_doc(db, knowledge_base_id, document_id)))
+                    db.commit()
+                except (ValueError, OSError) as error:
+                    if path:
+                        path.unlink(missing_ok=True)
+                    raise HTTPException(409, '无法保存知识库原件') from error
+                except Exception:
+                    if path:
+                        path.unlink(missing_ok=True)
+                    raise
+    finally:
+        if uploaded:
+            state.knowledge_indexer.schedule()
+    return uploaded
 
 
-@router.delete("/{knowledge_base_id}/documents/{document_id}", status_code=204)
-def delete_document(knowledge_base_id: str, document_id: str, request: Request) -> Response:
-    with database_connection(request.app.state.database_path) as connection:
-        row = connection.execute(
-            "SELECT stored_path FROM knowledge_documents WHERE id=? AND knowledge_base_id=?",
-            (document_id, knowledge_base_id),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="文档不存在")
-        stored_path = row["stored_path"]
-        connection.execute("DELETE FROM knowledge_documents WHERE id=?", (document_id,))
-        connection.execute(
-            "UPDATE knowledge_bases SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (knowledge_base_id,),
-        )
-    path = _stored_file_path(request.app.state.data_dir, stored_path)
-    if path and path.is_file() and not path.is_symlink():
+@router.put('/{knowledge_base_id}/documents/{document_id}')
+async def replace_document(knowledge_base_id: str, document_id: str, request: Request, file: UploadFile = File(...)):
+    filename, extension, data = await _read_upload(file)
+    state = request.app.state
+    new_path = None
+    try:
+        with database_connection(state.database_path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = _doc(db, knowledge_base_id, document_id)
+            revision = row['content_revision'] + 1
+            old_path = original_path(state.data_dir, knowledge_base_id, row['stored_path'])
+            relative, new_path = save_original(state.data_dir, knowledge_base_id, f'{document_id}-{revision}{extension}', data)
+            db.execute("UPDATE knowledge_documents SET content_revision=?,filename=?,extension=?,stored_path=?,size_bytes=?,status='processing',"
+                       "error=NULL,extracted_text='',char_count=0,source_spans_json=NULL,unsearchable_pages=0,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                       (revision, filename, extension, relative, len(data), document_id))
+            db.execute('DELETE FROM kb_index_jobs WHERE document_id=?', (document_id,))
+            db.execute('DELETE FROM kb_chunks WHERE document_id=?', (document_id,))
+            db.execute('UPDATE kb_index_state SET cache_revision=cache_revision+1 WHERE base_id=?', (knowledge_base_id,))
+            queue_document(db, knowledge_base_id, document_id, revision)
+            result = document_response(_doc(db, knowledge_base_id, document_id))
+    except Exception:
+        if new_path:
+            new_path.unlink(missing_ok=True)
+        raise
+    state.knowledge_indexer.schedule()
+    if old_path:
+        old_path.unlink(missing_ok=True)
+    return result
+
+
+@router.post('/{knowledge_base_id}/documents/{document_id}/retry', status_code=202)
+async def retry_document(knowledge_base_id: str, document_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        _doc(db, knowledge_base_id, document_id)
+        db.execute("UPDATE kb_index_jobs SET state='queued',error_code=NULL WHERE document_id=? AND state='failed'", (document_id,))
+        db.execute("UPDATE knowledge_documents SET status='processing',error=NULL WHERE id=? AND status='failed'", (document_id,))
+    request.app.state.knowledge_indexer.schedule()
+    return {'queued': True}
+
+
+@router.delete('/{knowledge_base_id}/documents/{document_id}', status_code=204)
+async def delete_document(knowledge_base_id: str, document_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = _doc(db, knowledge_base_id, document_id)
+        db.execute('DELETE FROM knowledge_documents WHERE id=?', (document_id,))
+        db.execute('UPDATE knowledge_bases SET updated_at=CURRENT_TIMESTAMP WHERE id=?', (knowledge_base_id,))
+        db.execute('UPDATE kb_index_state SET cache_revision=cache_revision+1 WHERE base_id=?', (knowledge_base_id,))
+        publish_generation(db, knowledge_base_id)
+    request.app.state.knowledge_indexer.schedule()
+    path = original_path(request.app.state.data_dir, knowledge_base_id, row['stored_path'])
+    if path:
         path.unlink(missing_ok=True)
     return Response(status_code=204)
 
 
-@router.post("/{knowledge_base_id}/search")
-def search_knowledge_base(
-    knowledge_base_id: str, payload: SearchRequest, request: Request
-) -> list[dict]:
-    with database_connection(request.app.state.database_path) as connection:
-        base = connection.execute(
-            "SELECT name FROM knowledge_bases WHERE id=?", (knowledge_base_id,)
-        ).fetchone()
-        if base is None:
-            raise HTTPException(status_code=404, detail="知识库不存在")
-        rows = connection.execute(
-            "SELECT id,knowledge_base_id,filename,extracted_text FROM knowledge_documents "
-            "WHERE knowledge_base_id=? AND status='ready'",
-            (knowledge_base_id,),
-        ).fetchall()
-    documents = [
-        {**dict(row), "knowledge_base_name": base["name"]}
-        for row in rows
-    ]
-    return search_documents(payload.query, documents, payload.limit)
+def original_response(state, row):
+    path = original_path(state.data_dir, row['knowledge_base_id'], row['stored_path'])
+    if not path or not path.is_file():
+        raise HTTPException(404, '原件不可用')
+    media_type = {'.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/plain', '.markdown': 'text/plain'}.get(row['extension'])
+    return FileResponse(path, media_type=media_type or 'application/octet-stream', filename=row['filename'],
+                        content_disposition_type='inline' if media_type else 'attachment', headers={'X-Content-Type-Options': 'nosniff'})
+
+
+@router.get('/{knowledge_base_id}/documents/{document_id}/original')
+def get_original(knowledge_base_id: str, document_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        return original_response(request.app.state, _doc(db, knowledge_base_id, document_id))
+
+
+@router.post('/{knowledge_base_id}/search')
+async def search_knowledge_base(knowledge_base_id: str, payload: SearchRequest, request: Request):
+    try:
+        return await request.app.state.knowledge_search.search(base_id=knowledge_base_id, query=payload.query,
+                                                               mode=payload.mode, limit=payload.limit)
+    except UnknownKnowledgeBase:
+        raise HTTPException(404, '知识库不存在') from None

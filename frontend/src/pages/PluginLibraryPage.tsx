@@ -4,7 +4,9 @@ import { api, ApiError } from '../api';
 import { AgentListPage, AgentListItem } from './AgentListPage';
 import { DifyPlugins } from '../../../backend/app/dify_plugins/ui/DifyPlugins';
 
-type Tab = 'Model' | 'Agent' | 'Skill' | 'MCP' | 'Tool' | 'Docker 沙箱' | '第三方插件';
+import { EmbeddingSettings } from '../components/EmbeddingSettings';
+
+type Tab = 'Embedding' | 'Model' | 'Agent' | 'Skill' | 'MCP' | 'Tool' | 'Docker 沙箱' | '第三方插件';
 type ThirdPartyTab = 'Dify' | 'DSH';
 type ModelConfig = { id: string; name: string; base_url: string; model: string; credential_configured: boolean; last_tested_at: string | null };
 type Skill = { name: string; description: string };
@@ -13,7 +15,7 @@ type MCPServer = { id: string; name: string; transport: string; url: string; com
 type MCPTool = { name: string; description: string; risk: string };
 type MCPTransport = 'stdio' | 'sse' | 'streamable_http';
 type SandboxSettings = { enabled: boolean; image: string; timeout_seconds: number; memory_mb: number; cpu_count: number; network_enabled: boolean; configured: boolean };
-const tabs: Tab[] = ['Model', 'Agent', 'Skill', 'MCP', 'Tool', 'Docker 沙箱', '第三方插件'];
+const tabs: Tab[] = ['Model', 'Embedding', 'Agent', 'Skill', 'MCP', 'Tool', 'Docker 沙箱', '第三方插件'];
 
 const TOOL_TEMPLATE = `def greet(name: str, punctuation: str = "!") -> str:
     """生成一条简短的问候语。
@@ -291,6 +293,7 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onC
     <header className="plugin-library-heading"><div><div className="eyebrow">LOCAL PLUGINS</div><h1>模型及插件库</h1><p>管理共享模型连接与本地 Agent、Skills、MCP 和 Python Tools。</p></div></header>
     <nav className="plugin-tabs" aria-label="插件类型">{tabs.map((tab) => <button key={tab} className={activeTab === tab ? 'active' : ''} onClick={() => setParams({ tab })}>{tab}<small>{tab === 'Model' ? models.length : tab === 'Agent' ? agents.length : tab === 'Skill' ? skills.length : tab === 'MCP' ? servers.length : tab === 'Tool' ? tools.length : ''}</small></button>)}</nav>
     {error && <div className="plugin-message error" role="alert">{error}<button onClick={() => setError('')}>×</button></div>}{message && <div className="plugin-message" role="status">{message}<button onClick={() => setMessage('')}>×</button></div>}
+    {activeTab === 'Embedding' && <EmbeddingSettings/>}
     {activeTab === 'Model' && <div className="plugin-list model-list">
       {modelMigrationWarnings.length > 0 && <div className="plugin-message error" role="alert">{modelMigrationWarnings.join(' ')}</div>}
       <div className="plugin-list-head"><div><h2>模型连接</h2><p className="plugin-helper">模型可供工作区和多个智能体使用。API 密钥只在本机加密保存，不包含在备份中。</p></div></div>

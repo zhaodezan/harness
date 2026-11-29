@@ -2,6 +2,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.db import database_connection
 from backend.app.main import create_app
+from tests.test_kb_index_lifecycle import wait_for_index
 
 
 def test_backup_exports_knowledge_text_without_filesystem_paths_and_restores_ids(tmp_path):
@@ -12,6 +13,7 @@ def test_backup_exports_knowledge_text_without_filesystem_paths_and_restores_ids
             f"/api/knowledge-bases/{kb['id']}/documents",
             files=[("files", ("facts.md", b"A confidential searchable fact", "text/markdown"))],
         ).json()[0]
+        wait_for_index(client)
         exported = client.get("/api/data/export").json()
 
         assert exported["knowledge_bases"][0]["id"] == kb["id"]
@@ -26,10 +28,13 @@ def test_backup_exports_knowledge_text_without_filesystem_paths_and_restores_ids
         assert imported.status_code == 200
         imported_id = imported.json()["knowledge_bases"][0]["id"]
         assert imported_id != kb["id"]
-        assert client.post(
+        wait_for_index(client)
+        response = client.post(
             f"/api/knowledge-bases/{imported_id}/search",
-            json={"query": "confidential searchable", "limit": 5},
-        ).json()[0]["snippet"] == "A confidential searchable fact"
+            json={"query": "confidential searchable", "limit": 5, "mode": "lexical"},
+        ).json()
+        assert response['groups'][0]['segments'][0]['text'] == 'A confidential searchable fact'
+        assert not response['groups'][0]['source']['original_available']
         with database_connection(database) as connection:
             restored = connection.execute(
                 "SELECT stored_path FROM knowledge_documents WHERE knowledge_base_id=?",

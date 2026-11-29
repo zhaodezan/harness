@@ -146,7 +146,10 @@ async def list_chat_options(agent_id: str, request: Request):
         if agent is None:
             raise HTTPException(status_code=404, detail="Agent 不存在")
         options, _ = chat_options(connection, request.app.state, agent)
-        return {"options": options, "defaults": default_chat_capabilities(agent, options)}
+        from backend.app.runtime.knowledge_tool import knowledge_choices
+
+        return {"options": options, "defaults": default_chat_capabilities(agent, options),
+                "knowledge_bases": knowledge_choices(connection, agent_id)}
 
 
 @router.get("/{agent_id}", response_model=AgentResponse)

@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.db import database_connection
 from backend.app.main import create_app
+from tests.test_kb_index_lifecycle import wait_for_index
 
 
 def test_knowledge_base_crud_upload_search_and_delete(tmp_path):
@@ -21,7 +22,8 @@ def test_knowledge_base_crud_upload_search_and_delete(tmp_path):
         )
         assert uploaded.status_code == 201
         document = uploaded.json()[0]
-        assert document["status"] == "ready"
+        assert document["status"] == "processing"
+        wait_for_index(client)
         assert document["filename"] == "guide.md"
         assert "extracted_text" not in document
         stored_files = list((data_dir / "knowledge-bases" / knowledge_base_id / "files").iterdir())
@@ -34,8 +36,10 @@ def test_knowledge_base_crud_upload_search_and_delete(tmp_path):
             json={"query": "Docker deployment", "limit": 5},
         )
         assert search.status_code == 200
-        assert search.json()[0]["filename"] == "guide.md"
-        assert "Docker" in search.json()[0]["snippet"]
+        group = search.json()['groups'][0]
+        assert search.json()['effective_mode'] == 'lexical'
+        assert group['source']['filename'] == 'guide.md'
+        assert 'Docker' in group['segments'][0]['text']
         listed = client.get(f"/api/knowledge-bases/{knowledge_base_id}/documents")
         assert listed.json()[0]["status"] == "ready"
 
@@ -51,7 +55,7 @@ def test_knowledge_base_crud_upload_search_and_delete(tmp_path):
         assert client.delete(f"/api/knowledge-bases/{knowledge_base_id}").status_code == 204
 
 
-def test_failed_upload_is_listed_without_storing_file_and_reference_blocks_delete(tmp_path):
+def test_failed_upload_keeps_original_and_reference_blocks_delete(tmp_path):
     database = tmp_path / "knowledge.sqlite3"
     data_dir = tmp_path / "data"
     with TestClient(create_app(database, data_dir=data_dir)) as client:
@@ -62,9 +66,11 @@ def test_failed_upload_is_listed_without_storing_file_and_reference_blocks_delet
         )
         assert response.status_code == 201
         doc = response.json()[0]
-        assert doc["status"] == "failed"
-        assert doc["error"]
-        assert list((data_dir / "knowledge-bases" / kb["id"] / "files").iterdir()) == []
+        wait_for_index(client)
+        indexed = client.get(f"/api/knowledge-bases/{kb['id']}/documents").json()[0]
+        assert indexed["status"] == "failed"
+        assert indexed["error"]
+        assert client.get(f"/api/knowledge-bases/{kb['id']}/documents/{doc['id']}/original").content == b"{"
 
         with database_connection(database) as connection:
             connection.execute(
@@ -90,7 +96,7 @@ def test_upload_limit_and_manual_search_do_not_mutate_chat_or_memories(tmp_path)
             json={"query": "nothing", "limit": 5},
         )
         assert search.status_code == 200
-        assert search.json() == []
+        assert search.json()['groups'] == []
         with database_connection(database) as connection:
             assert connection.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
             assert connection.execute("SELECT count(*) FROM memories").fetchone()[0] == 0

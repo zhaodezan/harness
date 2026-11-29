@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 import time
@@ -34,6 +35,11 @@ def main() -> int:
         threading.Thread(
             target=lambda: (time.sleep(1), webbrowser.open(url)), daemon=True
         ).start()
+
+    # Conda's MKL and pip-installed PyTorch can load separate Intel OpenMP DLLs
+    # on Windows. Use sequential MKL unless the user explicitly configured it.
+    if sys.platform == "win32" and (Path(sys.prefix) / "conda-meta").is_dir():
+        os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
     uvicorn.run("backend.app.main:app", host=host, port=port, log_level="info")
     return 0

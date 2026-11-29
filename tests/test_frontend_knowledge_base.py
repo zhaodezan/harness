@@ -10,7 +10,7 @@ def test_knowledge_base_page_supports_management_upload_and_debug_search():
     assert "FormData" in source
     for extension in (".md", ".txt", ".json", ".csv", ".pdf", ".docx"):
         assert extension in source
-    assert "调试搜索" in source
+    assert "测试搜索" in source
     assert "加入对话" not in source
     assert "发送给模型" not in source
     assert "status" in source and "error" in source

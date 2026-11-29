@@ -9,7 +9,9 @@ from fastapi.responses import StreamingResponse
 
 from backend.app.chat_images import MAX_IMAGES, collect_skill_images, public_images
 from backend.app.db import database_connection
-from backend.app.knowledge_base import format_knowledge_context, retrieve_authorized_documents
+from backend.app.kb.types import SearchMode
+from backend.app.routes.knowledge_bases import original_response
+from backend.app.runtime.knowledge_tool import KNOWLEDGE_TOOL, KnowledgeTurn, require_knowledge_base
 from backend.app.prompts import render_prompt
 from backend.app.provider.openai_compatible import ProviderError
 from backend.app.provider.streaming import stream_chat_events
@@ -60,6 +62,8 @@ class DebugConfig(BaseModel):
 
 
 class DebugRequest(BaseModel):
+    knowledge_base_id: str | None = Field(default=None, max_length=100)
+    knowledge_search_mode: SearchMode = 'hybrid'
     config: DebugConfig
     messages: list[DebugMessage] = Field(min_length=1, max_length=40)
     workspace: WorkspaceChoice | None = None
@@ -71,6 +75,17 @@ def _frame(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: {encoded}\n\n"
 
 
+@router.get('/{agent_id}/debug/sources/{base_id}/{document_id}/{revision}')
+def open_debug_source(agent_id: str, base_id: str, document_id: str, revision: int, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        require_knowledge_base(db, base_id, agent_id)
+        row = db.execute('SELECT * FROM knowledge_documents WHERE id=? AND knowledge_base_id=? AND content_revision=?',
+                         (document_id, base_id, revision)).fetchone()
+        if not row:
+            raise HTTPException(404, '文档已删除或已替换')
+        return original_response(request.app.state, row)
+
+
 @router.post("/{agent_id}/debug")
 async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
     await validate_execution_mode(
@@ -78,8 +93,6 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
         payload.workspace.execution_mode if payload.workspace else 'local',
     )
     config = payload.config
-    knowledge_results: list[dict] = []
-    knowledge_error = False
     with database_connection(request.app.state.database_path) as connection:
         agent_exists = connection.execute("SELECT 1 FROM agents WHERE id=?", (agent_id,)).fetchone()
         if agent_exists is None:
@@ -87,23 +100,10 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
         model = connection.execute(
             "SELECT base_url,model FROM model_configs WHERE id=?", (config.model_config_id,)
         ).fetchone()
-        if config.selected_knowledge_bases:
-            placeholders = ",".join("?" for _ in config.selected_knowledge_bases)
-            count = connection.execute(
-                f"SELECT count(*) FROM knowledge_bases WHERE id IN ({placeholders})",
-                config.selected_knowledge_bases,
-            ).fetchone()[0]
-            if count != len(set(config.selected_knowledge_bases)):
-                raise HTTPException(status_code=422, detail="调试配置包含不存在的知识库")
-        try:
-            last_user_message = next(
-                (item.content for item in reversed(payload.messages) if item.role == "user"), ""
-            )
-            knowledge_results = retrieve_authorized_documents(
-                connection, config.selected_knowledge_bases, last_user_message
-            )
-        except Exception:
-            knowledge_error = True
+        if payload.knowledge_base_id is not None:
+            require_knowledge_base(connection, payload.knowledge_base_id, agent_id, config.selected_knowledge_bases)
+    knowledge = (KnowledgeTurn(request.app.state, agent_id, payload.knowledge_base_id, payload.knowledge_search_mode,
+                               config.context_window, config.selected_knowledge_bases) if payload.knowledge_base_id is not None else None)
     if model is None or not model["base_url"] or not model["model"]:
         raise HTTPException(status_code=409, detail="调试配置引用的 Model 不存在或配置不完整")
     api_key = request.app.state.secret_store.get(f"model:{config.model_config_id}:api_key")
@@ -160,6 +160,12 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
     code_tool = sandbox_code_tool(registered_tools, mode=workspace['execution_mode']) if code_enabled else None
     if code_tool:
         registered_tools.append(code_tool)
+    knowledge_tool = None
+    if knowledge is not None:
+        knowledge_tool = {**KNOWLEDGE_TOOL}
+        if any(tool['name'] == knowledge_tool['name'] for tool in registered_tools):
+            knowledge_tool['name'] = 'internal:search_knowledge_base'
+        registered_tools.append(knowledge_tool)
     provider_names = model_tool_names([tool["name"] for tool in registered_tools])
     reverse_names = {provider: original for original, provider in provider_names.items()}
     provider_tools = [{"type": "function", "function": {
@@ -167,16 +173,8 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
     }} for tool in registered_tools]
 
     async def event_stream():
-        request_messages = list(messages)
-        if knowledge_results:
-            context = format_knowledge_context(knowledge_results)
-            last_user_index = next(
-                (index for index in range(len(request_messages) - 1, -1, -1)
-                 if request_messages[index]["role"] == "user"),
-                len(request_messages),
-            )
-            request_messages.insert(last_user_index, {"role": "system", "content": context})
-        execution_messages = list(request_messages)
+        execution_messages = list(messages)
+        answer = []
         delegation_budget = DelegationBudget([agent_id])
         tool_event_id = 0
         images: list[dict] = []
@@ -187,16 +185,6 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
 
         try:
             yield trace("run_started", "running", f"调试运行开始 · 模型：{model['model']}")
-            yield _frame("trace", {
-                "event_type": "knowledge_retrieval",
-                "status": "failed" if knowledge_error else ("completed" if knowledge_results else "empty"),
-                "hit_count": len(knowledge_results),
-                "sources": [
-                    {"knowledge_base_name": item["knowledge_base_name"], "filename": item["filename"]}
-                    for item in knowledge_results
-                ],
-                "summary": "知识库检索完成" if not knowledge_error else "知识库检索失败，已继续调试",
-            })
             yield _frame("trace", skill_context.trace())
             steps = [None]
             if config.mode == "plan_execute":
@@ -234,6 +222,7 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                         api_key=api_key, messages=execution_messages, tools=provider_tools,
                     ):
                         if event["type"] == "text":
+                            answer.append(event['text'])
                             yield _frame("delta", {"text": event["text"]})
                         elif event["type"] == "tool_calls":
                             calls = event["tool_calls"]
@@ -250,6 +239,12 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                     })
                     for call in calls:
                         definition = next((tool for tool in registered_tools if tool["name"] == call["name"]), None)
+                        if knowledge_tool is not None and definition is knowledge_tool:
+                            result = await knowledge.search(call['arguments'], execution_messages)
+                            execution_messages.append({'role': 'tool', 'tool_call_id': call['id'],
+                                                       'content': json.dumps(result, ensure_ascii=False)})
+                            yield trace('knowledge_retrieval', result['status'], knowledge.trace_summary(result))
+                            continue
                         tool_name = call['name'] or '未知工具'
                         display_arguments = (skill_cli_display_arguments(call['arguments'])
                                              if cli_tool is not None and definition is cli_tool else call['arguments'])
@@ -379,6 +374,11 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                 if step is not None:
                     yield trace("plan_step_completed", "completed", f"第 {step_index}/{len(steps)} 步已完成")
             yield trace("run_completed", "completed", "调试运行完成")
+            if knowledge:
+                sources = knowledge.citations(''.join(answer), lambda _, source: (
+                    f"/api/agents/{agent_id}/debug/sources/{source['base_id']}/{source['document_id']}/{source['document_revision']}"))
+                if sources:
+                    yield _frame('knowledge_sources', {'sources': sources})
             yield _frame("done", {})
         except MaxRoundsExceeded as error:
             yield trace('max_rounds_reached', 'stopped', str(error))

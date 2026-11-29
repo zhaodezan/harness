@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 
 def connect_database(database_path: str | Path) -> sqlite3.Connection:
@@ -523,6 +523,15 @@ def initialize_database(database_path: str | Path) -> None:
                     "CHECK (model_binding_cleared IN (0, 1))"
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (27)")
+            connection.commit()
+
+        if 28 not in applied:
+            from backend.app.kb.storage import initialize_index_schema
+
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=28").fetchone() is None:
+                initialize_index_schema(connection)
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (28)")
             connection.commit()
 
 

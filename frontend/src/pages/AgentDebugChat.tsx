@@ -11,6 +11,11 @@ import type { ChatImage } from '../components/ChatImages';
 import { isTerminalTrace } from '../runTrace';
 import type { RunTrace } from '../runTrace';
 import { MessageContent } from '../ChartMessageContent';
+import { api } from '../api';
+import { KnowledgeSearchPicker } from '../components/KnowledgeSearchPicker';
+import { KnowledgeSources } from '../components/KnowledgeSources';
+import { EMPTY_KNOWLEDGE, knowledgeRequest } from '../knowledgeSearch';
+import type { KnowledgeChoice, KnowledgeCitation, KnowledgeSelection } from '../knowledgeSearch';
 
 type DebugConfig = {
   model_config_id: string;
@@ -27,11 +32,21 @@ type DebugConfig = {
   sandbox_code_enabled: boolean;
   max_rounds: number;
 };
-type DebugMessage = { role: 'user' | 'assistant'; content: string; trace?: RunTrace[]; plan?: string; images?: ChatImage[] };
+type DebugMessage = { role: 'user' | 'assistant'; content: string; trace?: RunTrace[]; plan?: string; images?: ChatImage[]; knowledge_sources?: KnowledgeCitation[] };
 type Props = { agentId: string; config: DebugConfig };
 
 export function AgentDebugChat({ agentId, config }: Props) {
   const [messages, setMessages] = useState<DebugMessage[]>([]);
+  const [knowledgeOptions, setKnowledgeOptions] = useState<KnowledgeChoice[]>([]);
+  const [knowledge, setKnowledge] = useState<KnowledgeSelection>(EMPTY_KNOWLEDGE);
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{ knowledge_bases: KnowledgeChoice[] }>(`/agents/${agentId}/chat-options`, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) setKnowledgeOptions(data.knowledge_bases); }).catch(() => {});
+    return () => controller.abort();
+  }, [agentId, config.selected_knowledge_bases.join(',')]);
+  const allowedKnowledge = knowledgeOptions.filter((choice) => config.selected_knowledge_bases.includes(choice.id));
+  const selectedKnowledge = allowedKnowledge.some((choice) => choice.id === knowledge.id) ? knowledge.id : '';
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('调试对话只保存在当前页面；配置改动会自动保存。');
@@ -72,7 +87,7 @@ export function AgentDebugChat({ agentId, config }: Props) {
     try {
       const response = await fetch(`/api/agents/${agentId}/debug`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config, workspace: workspaceChoice, approval_mode: approvalMode, messages: history.map(({ role, content }) => ({ role, content })) }), signal,
+        body: JSON.stringify({ config, ...knowledgeRequest(selectedKnowledge, knowledge.mode), workspace: workspaceChoice, approval_mode: approvalMode, messages: history.map(({ role, content }) => ({ role, content })) }), signal,
       });
       if (!response.ok || !response.body) {
         const body = await response.json().catch(() => ({}));
@@ -100,6 +115,8 @@ export function AgentDebugChat({ agentId, config }: Props) {
             terminalReceived ||= isTerminalTrace(item);
           } else if (type === 'images') {
             updateReply((item) => ({ ...item, images: payload.images }));
+          } else if (type === 'knowledge_sources') {
+            updateReply((item) => ({ ...item, knowledge_sources: JSON.parse(data).sources }));
           } else if (type === 'plan') {
             updateReply((item) => ({ ...item, plan: payload.plan ?? '' }));
           } else if (type === 'done') {
@@ -150,6 +167,7 @@ export function AgentDebugChat({ agentId, config }: Props) {
         </RunTracePanel>}
         <div className="debug-message-content">{message.content ? <MessageContent content={message.content}/> : (busy && index === messages.length - 1 ? '正在生成…' : '')}</div>
         {message.role === 'assistant' && <ChatImages images={message.images}/>}
+        {message.role === 'assistant' && <KnowledgeSources sources={message.knowledge_sources}/>}
       </article>)}
     </div>
     <div className="agent-debug-status" role="status">{status}</div>
@@ -167,6 +185,7 @@ export function AgentDebugChat({ agentId, config }: Props) {
         : <button type="submit" disabled={!draft.trim() || !config.model_config_id}>发送调试消息</button>}
     </form>
     {workspaceError && <div role="alert" className="plugin-message error">{workspaceError}</div>}
+    <KnowledgeSearchPicker options={allowedKnowledge} value={knowledge} onChange={setKnowledge} disabled={busy}/>
     <WorkspacePicker sessionId="" disabled={busy} onChoice={reportWorkspaceChoice} onError={reportWorkspaceError}/>
   </section>;
 }

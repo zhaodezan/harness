@@ -47,6 +47,7 @@ from backend.app.routes.health import router as health_router
 from backend.app.routes.logs import router as logs_router
 from backend.app.routes.sandbox import router as sandbox_router
 from backend.app.routes.knowledge_bases import router as knowledge_bases_router
+from backend.app.routes.embedding import router as embedding_router
 from backend.app.routes.memories import router as memories_router
 from backend.app.routes.sessions import router as sessions_router
 from backend.app.routes.workspaces import router as workspaces_router
@@ -122,6 +123,7 @@ def create_app(
     data_dir: str | Path | None = None,
     dify_marketplace: Marketplace | None = None,
     dify_runner: DockerRunner | None = None,
+    knowledge_embedder=None,
 ) -> FastAPI:
     resolved_data_dir = Path(data_dir).expanduser() if data_dir is not None else get_data_dir()
     resolved_database_path = (
@@ -169,11 +171,23 @@ def create_app(
                 await asyncio.sleep(3600)
                 prune_expired_events(resolved_database_path)
                 await asyncio.to_thread(prune_chat_images, application.state)
+        from backend.app.kb.embedding import EmbeddingManager
+        from backend.app.kb.indexer import KnowledgeIndexer
+        from backend.app.kb.retrieval import KnowledgeSearch
+
+        application.state.knowledge_embedding = EmbeddingManager(
+            resolved_database_path, resolved_data_dir, application.state.http_client, application.state.secret_store, knowledge_embedder,
+        )
+        application.state.knowledge_indexer = KnowledgeIndexer(resolved_database_path, resolved_data_dir, application.state.knowledge_embedding)
+        application.state.knowledge_search = KnowledgeSearch(resolved_database_path, resolved_data_dir, application.state.knowledge_embedding)
+        application.state.knowledge_indexer.start()
         maintenance_task = asyncio.create_task(maintain_data())
         try:
             await application.state.mcp_connections.restore()
             yield
         finally:
+            await application.state.knowledge_embedding.close()
+            await application.state.knowledge_indexer.close()
             await application.state.scheduler.stop()
             maintenance_task.cancel()
             try:
@@ -187,7 +201,7 @@ def create_app(
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError):
-        if request.url.path == '/api/models' or request.url.path.startswith('/api/models/') or request.url.path.startswith('/api/dify-plugins/'):
+        if request.url.path == '/api/models' or request.url.path.startswith(('/api/models/', '/api/dify-plugins/', '/api/embedding')):
             # The default validation response includes rejected input; credentials must never be echoed.
             details = [{key: item[key] for key in ('loc', 'msg', 'type')} for item in error.errors()]
             return JSONResponse(status_code=422, content={'detail': details})
@@ -275,6 +289,7 @@ def create_app(
     application.include_router(logs_router)
     application.include_router(sandbox_router)
     application.include_router(knowledge_bases_router)
+    application.include_router(embedding_router)
     application.include_router(databases_router)
     application.include_router(scheduled_tasks_router)
     application.include_router(memories_router)

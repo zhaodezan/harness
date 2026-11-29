@@ -1,12 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import './chatComposerOptions.css';
+import type { KnowledgeChoice, KnowledgeSelection } from './knowledgeSearch';
 
 const kinds = ['local_tools', 'mcp_tools', 'skills', 'agents'] as const;
 type Kind = typeof kinds[number];
 type Option = { id: string; name: string; group?: string; description?: string };
 export type CapabilitySelection = Record<Kind, Option[]>;
-export type ChatOptions = { options: CapabilitySelection; defaults: Record<Kind, string[]> };
+export type ChatOptions = { options: CapabilitySelection; defaults: Record<Kind, string[]>; knowledge_bases?: KnowledgeChoice[] };
 export type ModelOption = { id: string; name: string; model: string; credential_configured: boolean; last_tested_at: string | null };
 export type ApprovalMode = 'allow_all' | 'user_approval';
 export const DEFAULT_APPROVAL_MODE: ApprovalMode = 'allow_all';
@@ -14,6 +15,7 @@ export type ChatPreference = {
   capabilities?: CapabilitySelection;
   model?: Pick<ModelOption, 'id' | 'name'>;
   approval_mode?: ApprovalMode;
+  knowledge?: KnowledgeSelection;
 };
 
 export function normalizeApprovalMode(value: unknown): ApprovalMode {

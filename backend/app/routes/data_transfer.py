@@ -1,9 +1,13 @@
 import json
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.background import BackgroundTasks
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from starlette.background import BackgroundTask
+from backend.app.kb.backup import create_archive, read_archive
+from backend.app.kb.storage import queue_document, save_original
+from backend.app.kb.types import ChunkSettings
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.db import database_connection
@@ -34,6 +38,7 @@ def _portable_message_metadata(raw) -> str:
         metadata = json.loads(raw)
         if isinstance(metadata, dict):
             metadata.pop('images', None)
+            metadata.pop('knowledge_sources', None)
             return json.dumps(metadata, ensure_ascii=True)
     except (TypeError, ValueError, RecursionError):
         pass
@@ -77,8 +82,10 @@ def export_data(request: Request):
             "SELECT id,name,transport,command,args_json,cwd,url,enabled,env_names_json,created_at FROM mcp_servers ORDER BY rowid"
         ).fetchall()]
         knowledge_bases = [dict(row) for row in connection.execute(
-            "SELECT id,name,created_at,updated_at FROM knowledge_bases ORDER BY rowid"
+            "SELECT b.id,b.name,b.created_at,b.updated_at,s.settings_json FROM knowledge_bases b LEFT JOIN kb_index_state s ON s.base_id=b.id ORDER BY b.rowid"
         ).fetchall()]
+        for base in knowledge_bases:
+            base["settings"] = json.loads(base.pop("settings_json") or "{}")
         knowledge_documents = [dict(row) for row in connection.execute(
             "SELECT id,knowledge_base_id,filename,extension,extracted_text,char_count,status,error,created_at,updated_at "
             "FROM knowledge_documents ORDER BY rowid"
@@ -115,6 +122,9 @@ def preview_import(payload: ImportPayload, request: Request):
         existing_names = {row[0] for row in connection.execute("SELECT name FROM mcp_servers")}
     conflicts = sorted({name for name in incoming_names if name in existing_names})
     warnings = []
+    remote_confirmation = bool(payload.knowledge_documents and request.app.state.knowledge_embedding.settings.provider == 'remote')
+    if remote_confirmation:
+        warnings.append('当前使用远程 Embedding。恢复知识库后，文档片段将发送至已配置的服务；请确认后再导入。')
     if payload.secrets_included:
         warnings.append("文件声明包含凭据，但出于安全原因不会导入任何密钥。")
     if payload.models or (payload.format_version == 1 and payload.agents):
@@ -136,12 +146,26 @@ def preview_import(payload: ImportPayload, request: Request):
         "scheduled_tasks": len(payload.scheduled_tasks),
         "mcp_name_conflicts": conflicts,
         "warnings": warnings,
+        "remote_embedding_confirmation": remote_confirmation,
         "secrets_imported": 0,
     }
 
 
+def _confirm_remote_restore(payload, request, confirmed):
+    if (payload.knowledge_documents and request.app.state.knowledge_embedding.settings.provider == 'remote' and not confirmed):
+        raise HTTPException(409, '请确认恢复资料将发送至当前远程 Embedding 服务')
+
+
 @router.post("/import")
-def import_data(payload: ImportPayload, request: Request, background_tasks: BackgroundTasks):
+async def import_data(payload: ImportPayload, request: Request, background_tasks: BackgroundTasks, confirm_remote_embedding: bool = False):
+    _confirm_remote_restore(payload, request, confirm_remote_embedding)
+    result = _import_data(payload, request, background_tasks, {})
+    request.app.state.knowledge_indexer.schedule()
+    return result
+
+
+def _import_data(payload, request, background_tasks, originals):
+    saved_files = []
     agent_map: dict[str, str] = {}
     session_map: dict[str, str] = {}
     selected_mcp_by_agent: dict[str, list[str]] = {}
@@ -175,6 +199,9 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
                     "INSERT INTO knowledge_bases(id,name) VALUES(?,?)",
                     (new_id, name.strip()),
                 )
+                settings = ChunkSettings.model_validate(knowledge_base.get('settings', {})).model_dump_json()
+                connection.execute('INSERT INTO kb_index_state(base_id,settings_json,published_chunk_settings_json) VALUES (?,?,?)',
+                                   (new_id, settings, settings))
                 imported_knowledge_bases.append({"id": new_id, "name": name.strip()})
 
             document_ids: set[str] = set()
@@ -191,17 +218,31 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
                     or not isinstance(filename, str) or not filename or len(filename) > 255
                     or extension not in {".md", ".markdown", ".txt", ".json", ".csv", ".pdf", ".docx"}
                     or not isinstance(extracted_text, str) or len(extracted_text) > 2_000_000
-                    or status_value not in {"ready", "failed"}
+                    or status_value not in {"ready", "failed", "processing"}
                     or (status_value == "failed" and extracted_text)
                     or (error is not None and (not isinstance(error, str) or len(error) > 500))):
                     raise HTTPException(status_code=422, detail="导入文件包含无效的知识库文档")
                 document_ids.add(old_id)
+                new_doc_id = uuid4().hex
+                new_base_id = knowledge_base_map[old_knowledge_base_id]
+                stored_path = ''
+                size = None
+                if old_id in originals:
+                    stored_path, path = save_original(request.app.state.data_dir, new_base_id, new_doc_id + extension, originals[old_id])
+                    saved_files.append(path)
+                    size = len(originals[old_id])
+                    status_value, extracted_text, error = 'processing', '', None
+                elif extracted_text:
+                    status_value, error = 'processing', None
+                elif status_value == 'processing':
+                    status_value, error = 'failed', '旧备份没有原件或已提取文本'
                 connection.execute(
                     "INSERT INTO knowledge_documents(id,knowledge_base_id,filename,extension,stored_path,"
-                    "extracted_text,char_count,status,error) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (uuid4().hex, knowledge_base_map[old_knowledge_base_id], filename,
-                     extension, "", extracted_text, len(extracted_text), status_value, error),
+                    "extracted_text,char_count,status,error,size_bytes) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (new_doc_id, new_base_id, filename, extension, stored_path, extracted_text, len(extracted_text), status_value, error, size),
                 )
+                if status_value == 'processing':
+                    queue_document(connection, new_base_id, new_doc_id, 1)
                 imported_knowledge_documents += 1
 
             for database_config in payload.database_connections:
@@ -455,10 +496,14 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
                     "UPDATE agents SET selected_mcp_tools_json = ? WHERE id = ?",
                     (__import__("json").dumps(remapped), agent_id),
                 )
-    except HTTPException:
+    except Exception as error:
+        for path in saved_files:
+            path.unlink(missing_ok=True)
+        if isinstance(error, HTTPException):
+            raise
+        if isinstance(error, (KeyError, TypeError, ValueError, OSError)):
+            raise HTTPException(status_code=422, detail="导入文件格式无效或无法保存原件") from None
         raise
-    except (KeyError, TypeError, ValueError) as error:
-        raise HTTPException(status_code=422, detail="导入文件格式无效") from error
     request.app.state.database_manager.register_tools(request.app.state.tool_registry)
     return {"models_imported": imported_model_count,
             "knowledge_bases_imported": len(imported_knowledge_bases),
@@ -471,3 +516,42 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
             "agents_imported": len(agent_map), "sessions_imported": len(session_map),
             "messages_imported": len(payload.messages), "mcp_servers_imported": mcp_imported,
             "secrets_imported": 0, "warnings": import_warnings}
+
+
+@router.get('/export-archive')
+def export_archive(request: Request):
+    manifest = json.loads(export_data(request).body)
+    with database_connection(request.app.state.database_path) as db:
+        originals = db.execute('SELECT id,knowledge_base_id,stored_path FROM knowledge_documents').fetchall()
+        try:
+            path = create_archive(request.app.state.data_dir, manifest, originals)
+        except (ValueError, OSError) as error:
+            raise HTTPException(422, '无法导出原件或备份超过大小限制') from None
+    return FileResponse(path, filename='agent-harness-backup.zip', media_type='application/zip',
+                        background=BackgroundTask(path.unlink, missing_ok=True))
+
+
+async def _archive_payload(file):
+    import asyncio
+    try:
+        manifest, originals = await asyncio.to_thread(read_archive, file.file)
+        return ImportPayload.model_validate(manifest), originals
+    except ValueError:
+        raise HTTPException(422, '备份文件格式无效或超过大小限制') from None
+    finally:
+        await file.close()
+
+
+@router.post('/preview-archive')
+async def preview_archive(request: Request, file: UploadFile = File(...)):
+    payload, originals = await _archive_payload(file)
+    return {**preview_import(payload, request), 'originals': len(originals)}
+
+
+@router.post('/import-archive')
+async def import_archive(request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...), confirm_remote_embedding: bool = False):
+    payload, originals = await _archive_payload(file)
+    _confirm_remote_restore(payload, request, confirm_remote_embedding)
+    result = _import_data(payload, request, background_tasks, originals)
+    request.app.state.knowledge_indexer.schedule()
+    return result
