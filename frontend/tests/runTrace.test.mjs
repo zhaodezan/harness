@@ -23,6 +23,17 @@ test('saved summaries keep only the in-memory previews matching their event IDs'
   assert.deepEqual(mergeRunTraces('current', [tool, otherTool, finished], null), [tool, otherTool, finished]);
 });
 
+test('a complete knowledge output survives saving only for the matching live session and event', () => {
+  const lookup = { ...event('one', 'knowledge_retrieval', 'completed'), id: 27 };
+  const finished = event('one', 'run_completed', 'completed');
+  const details = { tool_name: 'search_knowledge_base', input: { text: '{}', truncated: false },
+    knowledge_output: { status: 'completed', excerpts: [{ cite: '[1]', file: 'guide.txt', locator: {}, passages: ['full result'] }] } };
+  const live = { sessionId: 'current', events: [{ ...lookup, tool_details: details }] };
+  assert.equal(mergeRunTraces('current', [lookup, finished], live)[0].tool_details.knowledge_output, details.knowledge_output);
+  assert.equal(mergeRunTraces('other', [lookup, finished], live)[0].tool_details, undefined);
+  assert.equal(mergeRunTraces('current', [lookup, finished], null)[0].tool_details, undefined);
+});
+
 test('a partial history read cannot replace a local stop or live events', () => {
   const start = event('one', 'run_started');
   const stopped = event('one', 'run_cancelled', 'cancelled');

@@ -14,7 +14,7 @@ import { MessageContent } from '../ChartMessageContent';
 import { api } from '../api';
 import { KnowledgeSearchPicker } from '../components/KnowledgeSearchPicker';
 import { KnowledgeSources } from '../components/KnowledgeSources';
-import { EMPTY_KNOWLEDGE, knowledgeRequest } from '../knowledgeSearch';
+import { availableKnowledgeMode, EMPTY_KNOWLEDGE, knowledgeRequest } from '../knowledgeSearch';
 import type { KnowledgeChoice, KnowledgeCitation, KnowledgeSelection } from '../knowledgeSearch';
 
 type DebugConfig = {
@@ -87,7 +87,7 @@ export function AgentDebugChat({ agentId, config }: Props) {
     try {
       const response = await fetch(`/api/agents/${agentId}/debug`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config, ...knowledgeRequest(selectedKnowledge, knowledge.mode), workspace: workspaceChoice, approval_mode: approvalMode, messages: history.map(({ role, content }) => ({ role, content })) }), signal,
+        body: JSON.stringify({ config, ...knowledgeRequest(selectedKnowledge, availableKnowledgeMode(allowedKnowledge.find((choice) => choice.id === selectedKnowledge), knowledge.mode)), workspace: workspaceChoice, approval_mode: approvalMode, messages: history.map(({ role, content }) => ({ role, content })) }), signal,
       });
       if (!response.ok || !response.body) {
         const body = await response.json().catch(() => ({}));

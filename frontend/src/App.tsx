@@ -10,30 +10,32 @@ import { ChatImages } from './components/ChatImages';
 import type { ChatImage } from './components/ChatImages';
 import { groupRunTraces, isTerminalTrace, mergeRunTraces } from './runTrace';
 import type { RunTrace, SessionTrace } from './runTrace';
-import { ApprovalModePicker, ChatCapabilitiesPicker, ChatModelPicker, DEFAULT_APPROVAL_MODE, chatRequestOptions, defaultCapabilities, normalizeApprovalMode } from './ChatComposerOptions';
+import { ApprovalModePicker, ChatCapabilitiesPicker, ChatModelPicker, DEFAULT_APPROVAL_MODE, chatRequestOptions, defaultCapabilities, isReadyChatModel, normalizeApprovalMode } from './ChatComposerOptions';
 import type { ChatOptions, ChatPreference, ModelOption } from './ChatComposerOptions';
 import { AgentListPage } from './pages/AgentListPage';
 import { AgentConfigPage } from './pages/AgentConfigPage';
 import { PluginLibraryPage } from './pages/PluginLibraryPage';
 import { KnowledgeBasePage } from './pages/KnowledgeBasePage';
+import { KnowledgeMapsPage } from './pages/KnowledgeMapsPage';
 import { DatabasePage } from './pages/DatabasePage';
 import { ScheduledTasksPage } from './pages/ScheduledTasksPage';
-import { WorkspacePicker } from './components/WorkspacePicker';
+import { EvaluationsPage } from './pages/EvaluationsPage';
+import { DEFAULT_WORKSPACE_CHOICE, WorkspacePicker } from './components/WorkspacePicker';
 import type { WorkspaceChoice, WorkspaceView } from './components/WorkspacePicker';
 import { WorkspaceFileDrawer } from './components/WorkspaceFileDrawer';
 import { KnowledgeSearchPicker } from './components/KnowledgeSearchPicker';
 import { KnowledgeSources } from './components/KnowledgeSources';
-import { EMPTY_KNOWLEDGE, knowledgeRequest } from './knowledgeSearch';
+import { availableKnowledgeMode, EMPTY_KNOWLEDGE, knowledgeRequest } from './knowledgeSearch';
 import type { KnowledgeCitation } from './knowledgeSearch';
 import { MessageContent } from './ChartMessageContent';
 import { shouldFollowChatBottom } from './chatScroll';
 
 type Agent = { id: string; name: string; model: string | null; model_config_name?: string | null; mode: string; base_url?: string; system_prompt?: string; context_window?: number; max_rounds?: number; skill_directory?: string; selected_skills?: string[]; prompt_variables?: Record<string, string>; input_rate_per_million?: number | null; output_rate_per_million?: number | null };
 type PromptVersion = { id: string; content: string; created_at: string };
-type Session = { id: string; agent_id: string | null; title: string };
+type Session = { id: string; agent_id: string | null; title: string; display_title?: string | null; created_at?: string };
 type Message = { id: string; role: string; content: string; run_id?: string; plan?: string; images?: ChatImage[]; knowledge_sources?: KnowledgeCitation[] };
-type SearchHit = { session_id: string; agent_id: string | null; title: string; matched_message: string | null };
-type Draft = { text: string; branchMessageId: string };
+type SearchHit = Omit<Session, 'id' | 'created_at'> & { session_id: string; matched_message: string | null; session_created_at?: string };
+type Draft = { text: string; branchMessageId: string; workspace?: WorkspaceChoice };
 type Memory = { id: string; content: string; scope: string; agent_id: string | null };
 type PendingApproval = { approval_id: string; tool_name: string; description: string; arguments: Record<string, unknown>; execution_mode?: 'local' | 'sandbox'; working_directory?: string };
 type LogEvent = { id: number; occurred_at: string; run_id: string; session_id: string | null; level: string; subsystem: string; event_type: string; status: string; duration_ms: number | null; summary: string; input_tokens: number | null; output_tokens: number | null; estimated_cost: number | null; cost_currency: string | null };
@@ -44,10 +46,19 @@ type MCPServer = { id: string; name: string; transport: string; url: string; com
 type SkillSummary = { name: string; description: string };
 type StartupStatus = { completed: boolean; agent: { id: string; name: string; model: string | null } | null };
 type DiagnosticCheck = { name: string; ok: boolean; detail: string };
-type ImportPreview = { remote_embedding_confirmation?: boolean; archive?: File; payload: Record<string, unknown>; agents: number; sessions: number; messages: number; memories: number; mcp_servers: number; mcp_name_conflicts: string[]; warnings: string[] };
+type ImportPreview = { archive?: File; payload: Record<string, unknown>; agents: number; sessions: number; messages: number; memories: number; mcp_servers: number; mcp_name_conflicts: string[]; warnings: string[] };
 
 const EMPTY_DRAFT: Draft = { text: '', branchMessageId: '' };
 const CHAT_PREFERENCES_KEY = 'agent-harness:chat-preferences:v1';
+
+function sessionLabel({ title, display_title, created_at }: Session) {
+  if (display_title) return display_title;
+  const label = title || '新对话';
+  if (label !== '新对话' || !created_at) return label;
+  const date = new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(created_at) ? created_at.replace(' ', 'T') + 'Z' : created_at);
+  if (Number.isNaN(date.getTime())) return label;
+  return `${label} · ${date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })}`;
+}
 
 function useChatTabState<T>(key: string) {
   const [value, setValue] = useState<Record<string, T>>(() => {
@@ -67,27 +78,27 @@ function App() {
   const { pathname } = useLocation();
   const agentId = matchPath('/agents/:agentId/chat', pathname)?.params.agentId;
   const scopeKey = agentId ? `agent:${agentId}` : 'workspace';
-  const [selectedSessions, setSelectedSessions] = useChatTabState<string>('agent-harness:selected-sessions:v1');
+  const [selectedSessions, setSelectedSessions] = useChatTabState<string | undefined>('agent-harness:selected-sessions:v1');
   const [drafts, setDrafts] = useChatTabState<Draft>('agent-harness:chat-drafts:v1');
   const [composerByChat, setComposerByChat] = useChatTabState<ChatPreference>(CHAT_PREFERENCES_KEY);
   return <ScopedApp key={scopeKey} agentId={agentId} sessionId={selectedSessions[scopeKey] ?? ''}
-    setSessionId={(update) => setSelectedSessions((previous) => {
-      const next = typeof update === 'function' ? update(previous[scopeKey] ?? '') : update;
-      return next === (previous[scopeKey] ?? '') ? previous : { ...previous, [scopeKey]: next };
+    setSelectedSession={(update) => setSelectedSessions((previous) => {
+      const next = typeof update === 'function' ? update(previous[scopeKey]) : update;
+      return next === previous[scopeKey] ? previous : { ...previous, [scopeKey]: next };
     })} drafts={drafts} setDrafts={setDrafts} composerByChat={composerByChat} setComposerByChat={setComposerByChat}/>;
 }
 
 type ScopedAppProps = {
   agentId?: string;
   sessionId: string;
-  setSessionId: Dispatch<SetStateAction<string>>;
+  setSelectedSession: Dispatch<SetStateAction<string | undefined>>;
   drafts: Record<string, Draft>;
   setDrafts: Dispatch<SetStateAction<Record<string, Draft>>>;
   composerByChat: Record<string, ChatPreference>;
   setComposerByChat: Dispatch<SetStateAction<Record<string, ChatPreference>>>;
 };
 
-function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, composerByChat, setComposerByChat }: ScopedAppProps) {
+function ScopedApp({ agentId, sessionId, setSelectedSession, drafts, setDrafts, composerByChat, setComposerByChat }: ScopedAppProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const chatPath = agentId ? `/agents/${encodeURIComponent(agentId)}/chat` : '/chat';
@@ -127,14 +138,19 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
   const [catalogRefresh, setCatalogRefresh] = useState(0);
   const [modelRefresh, setModelRefresh] = useState(0);
   const composerPrefix = agentId ?? 'workspace';
-  const composerKey = `${composerPrefix}:${sessionId || 'draft'}`;
-  const { text: draft, branchMessageId } = drafts[composerKey] ?? EMPTY_DRAFT;
+  const draftKey = `${composerPrefix}:draft`;
+  const composerKey = sessionId ? `${composerPrefix}:${sessionId}` : draftKey;
+  const { text: draft, branchMessageId, workspace: draftWorkspace } = drafts[composerKey] ?? EMPTY_DRAFT;
   const updateDraft = (change: Partial<Draft>) => setDrafts((previous) => ({
     ...previous, [composerKey]: { ...(previous[composerKey] ?? EMPTY_DRAFT), ...change },
   }));
   const setDraft = (text: string) => updateDraft({ text });
   const setBranchMessageId = (id: string) => updateDraft({ branchMessageId: id });
   const preference = composerByChat[composerKey];
+  const workspaceDefault = !agentId && !sessionId && !modelState.error
+    ? modelState.data.find((item) => item.is_workspace_default && isReadyChatModel(item))
+    : undefined;
+  const chosenModel = preference?.model ?? (workspaceDefault && { id: workspaceDefault.id, name: workspaceDefault.name });
   const approvalMode = normalizeApprovalMode(preference?.approval_mode ?? DEFAULT_APPROVAL_MODE);
   const chatCatalog = catalogState?.data;
   const capabilitySelection = preference?.capabilities ?? (chatCatalog && defaultCapabilities(chatCatalog));
@@ -142,19 +158,26 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
     setComposerByChat((previous) => ({ ...previous, [composerKey]: { ...previous[composerKey], ...change } }));
   };
   const copyComposerToSession = (id: string) => {
-    if (!preference) return;
-    setComposerByChat((previous) => ({ ...previous, [`${composerPrefix}:${id}`]: preference }));
+    if (!preference && !chosenModel) return;
+    setComposerByChat((previous) => {
+      const next = { ...previous, [`${composerPrefix}:${id}`]: { ...preference, model: chosenModel } };
+      if (!sessionId) delete next[composerKey];
+      return next;
+    });
   };
   const [busy, setBusy] = useState(false);
   const activeController = useRef<AbortController | null>(null);
-  const [creatingSession, setCreatingSession] = useState(false);
   const [error, setError] = useState('');
-  const [workspaceChoice, setWorkspaceChoice] = useState<WorkspaceChoice>({ group_id: null, execution_mode: 'local' });
+  const [savedWorkspaceChoice, setSavedWorkspaceChoice] = useState(DEFAULT_WORKSPACE_CHOICE);
+  const workspaceChoice = sessionId ? savedWorkspaceChoice : draftWorkspace ?? DEFAULT_WORKSPACE_CHOICE;
   const workspaceEpoch = useRef({ sessionId, value: 0 });
   if (workspaceEpoch.current.sessionId !== sessionId) workspaceEpoch.current = { sessionId, value: workspaceEpoch.current.value + 1 };
   const epoch = workspaceEpoch.current.value;
   const [workspaceStatus, setWorkspaceStatus] = useState<{ sessionId: string; ready: boolean; epoch: number }>({ sessionId: '', ready: true, epoch: 0 });
-  const reportWorkspaceChoice = useCallback((choice: WorkspaceChoice) => setWorkspaceChoice(choice), []);
+  const reportWorkspaceChoice = useCallback((choice: WorkspaceChoice) => {
+    if (sessionId) setSavedWorkspaceChoice(choice);
+    else setDrafts((previous) => ({ ...previous, [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), workspace: choice } }));
+  }, [sessionId, draftKey, setDrafts]);
   const reportWorkspaceReady = useCallback((id: string, ready: boolean) => setWorkspaceStatus({ sessionId: id, ready, epoch }), [epoch]);
   const reportWorkspaceError = useCallback((message: string) => setError(message), []);
   useLayoutEffect(() => {
@@ -259,7 +282,8 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
     const list = await api<Session[]>(`/sessions?${sessionScope}`, { signal });
     if (signal?.aborted || request !== sessionListRequest.current) return;
     setSessions(list);
-    setSessionId((current) => list.some((item) => item.id === current) ? current : list[0]?.id ?? '');
+    // An empty string is an intentionally opened draft; undefined means no selection yet.
+    setSelectedSession((current) => current === '' || list.some((item) => item.id === current) ? current : list[0]?.id);
   };
 
   const loadMemories = async (signal?: AbortSignal) => {
@@ -277,21 +301,24 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
   };
 
   const deleteSession = async (session: Session) => {
-    if (!window.confirm(`删除对话「${session.title}」？此操作无法撤销。`)) return;
+    if (!window.confirm(`删除对话「${sessionLabel(session)}」？此操作无法撤销。`)) return;
     try {
       await api(`/sessions/${session.id}`, { method: 'DELETE' });
       setSessions((items) => items.filter((item) => item.id !== session.id));
-      if (sessionId === session.id) { setSessionId(''); setMessages([]); }
+      setSelectedSession((current) => current === session.id ? undefined : current);
       await loadSessions();
     } catch (e) { setError((e as Error).message); }
   };
 
   const renameSession = async (session: Session) => {
-    const title = window.prompt('输入新的对话名称', session.title);
+    const title = window.prompt('输入新的对话名称', session.display_title || session.title || '新对话');
     if (title === null || !title.trim()) return;
     try {
-      await api(`/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ title: title.trim() }) });
-      setSessions((items) => items.map((item) => item.id === session.id ? { ...item, title: title.trim() } : item));
+      const name = title.trim();
+      await api(`/sessions/${session.id}`, { method: 'PATCH', body: JSON.stringify({ title: name }) });
+      const display_title = name === session.title ? session.display_title : null;
+      setSessions((items) => items.map((item) => item.id === session.id ? { ...item, title: name, display_title } : item));
+      setSearchHits((items) => items.map((item) => item.session_id === session.id ? { ...item, title: name, display_title } : item));
     } catch (e) { setError((e as Error).message); }
   };
 
@@ -449,13 +476,13 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
   };
 
   const selectSession = (id: string) => {
-    if (busy || creatingSession) return;
+    if (busy) return;
     if (id !== sessionId) {
       setMessages([]);
       setContextSummaries([]);
       setError('');
       setLoadedHistoryId('');
-      setSessionId(id);
+      setSelectedSession(id);
     }
     if (!isChatPage) navigate(chatPath);
   };
@@ -541,41 +568,45 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
 
   const historyLoading = !!sessionId && loadedHistoryId !== sessionId;
   const workspaceReady = !sessionId || (workspaceStatus.sessionId === sessionId && workspaceStatus.epoch === epoch && workspaceStatus.ready);
-  const createSession = (signal?: AbortSignal, workspace: WorkspaceChoice = workspaceChoice) => api<Session>('/sessions', {
-    method: 'POST', body: JSON.stringify({ agent_id: agentId ?? null, workspace }), signal,
+  const createSession = (signal: AbortSignal) => api<Session>('/sessions', {
+    method: 'POST', body: JSON.stringify({ agent_id: agentId ?? null, workspace: workspaceChoice }), signal,
   });
   const attachSession = (session: Session, history: Message[]) => {
     ++sessionListRequest.current;
     preparedSession.current = session.id;
     setLoadedHistoryId(session.id);
-    setSessionId(session.id);
+    setSelectedSession(session.id);
     setSessions((items) => [session, ...items.filter((item) => item.id !== session.id)]);
     setMessages(history);
   };
 
-  const newChat = async () => {
-    if (!canChat || busy || creatingSession) return;
-    setCreatingSession(true);
-    try {
-      const session = await createSession(undefined, workspaceReady ? workspaceChoice : { group_id: null, execution_mode: 'local' });
-      if (!mounted.current) return;
-      attachSession(session, []);
-      setError('');
-      if (!isChatPage) navigate(chatPath);
-    } catch (e) { setError((e as Error).message); }
-    finally { setCreatingSession(false); }
+  const newChat = () => {
+    if (!canChat || busy) return;
+    if (sessionId) {
+      const workspace = workspaceReady ? workspaceChoice : DEFAULT_WORKSPACE_CHOICE;
+      setDrafts((previous) => previous[draftKey]?.workspace ? previous : {
+        ...previous, [draftKey]: { ...(previous[draftKey] ?? EMPTY_DRAFT), workspace },
+      });
+      setMessages([]);
+      setContextSummaries([]);
+      setLoadedHistoryId('');
+      setWorkspaceView(null);
+    }
+    setSelectedSession('');
+    setError('');
+    if (!isChatPage) navigate(chatPath);
   };
 
   const send = async () => {
-    if (!draft.trim() || activeController.current || creatingSession || historyLoading || !workspaceReady || !canChat) return;
-    if (!agentId && !preference?.model) { setError('请先为工作区对话选择模型。'); return; }
+    if (!draft.trim() || activeController.current || historyLoading || !workspaceReady || !canChat) return;
+    if (!agentId && !chosenModel) { setError('请先为工作区对话选择模型。'); return; }
     if (!capabilitySelection) {
       setError(catalogState?.error ? '无法加载对话工具，请通过「＋」重试。' : '正在加载对话工具，请稍后发送。');
       return;
     }
     const chosenKnowledge = preference?.knowledge ?? EMPTY_KNOWLEDGE;
-    const sendOptions = { ...chatRequestOptions(capabilitySelection, preference?.model, approvalMode),
-      ...knowledgeRequest(chosenKnowledge.id, chosenKnowledge.mode) };
+    const sendOptions = { ...chatRequestOptions(capabilitySelection, chosenModel, approvalMode),
+      ...knowledgeRequest(chosenKnowledge.id, availableKnowledgeMode(chatCatalog?.knowledge_bases?.find((choice) => choice.id === chosenKnowledge.id), chosenKnowledge.mode)) };
     const text = draft.trim();
     let currentSession = sessionId;
     let activeRunId = '';
@@ -637,6 +668,11 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
         }
         if (response.status === 422 || response.status === 409) { setCatalogRefresh((n) => n + 1); setModelRefresh((n) => n + 1); }
         throw new Error(typeof body.detail === 'string' ? body.detail : '无法发送消息，请检查对话选项。');
+      }
+      const current = sessions.find((item) => item.id === currentSession);
+      if (!createBranch && !current?.display_title && (!current?.title || current.title === '新对话')) {
+        // The backend has saved the opening prompt once it accepts the request.
+        void loadSessions(signal).catch(() => {});
       }
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
       while (true) {
@@ -703,9 +739,7 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
   };
   const confirmImport = async () => {
     if (!importPreview) return;
-    const remoteConfirmed = !!importPreview.remote_embedding_confirmation;
-    if (remoteConfirmed && !window.confirm('确认将恢复的知识库资料发送至当前远程 Embedding 服务？')) return;
-    try { const result = await api<{ agents_imported: number; sessions_imported: number; messages_imported: number; mcp_servers_imported: number }>((importPreview.archive ? '/data/import-archive' : '/data/import') + (remoteConfirmed ? '?confirm_remote_embedding=true' : ''), { method: 'POST', body: importPreview.archive ? (() => { const form = new FormData(); form.append('file', importPreview.archive); return form; })() : JSON.stringify(importPreview.payload) }); setDataTransferStatus(`已导入 ${result.agents_imported} 个智能体、${result.sessions_imported} 个对话和 ${result.messages_imported} 条消息。凭据需重新配置。`); setImportPreview(null); await loadAgents(); if (mounted.current && canChat) await loadSessions(); }
+    try { const result = await api<{ agents_imported: number; sessions_imported: number; messages_imported: number; mcp_servers_imported: number }>(importPreview.archive ? '/data/import-archive' : '/data/import', { method: 'POST', body: importPreview.archive ? (() => { const form = new FormData(); form.append('file', importPreview.archive); return form; })() : JSON.stringify(importPreview.payload) }); setDataTransferStatus(`已导入 ${result.agents_imported} 个智能体、${result.sessions_imported} 个对话和 ${result.messages_imported} 条消息。凭据需重新配置。`); setImportPreview(null); await loadAgents(); if (mounted.current && canChat) await loadSessions(); }
     catch (e) { setError((e as Error).message); }
   };
 
@@ -745,30 +779,30 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
       <div className="composer-wrap">
         {branchMessageId && <div className="branch-notice">正在从选中的消息创建一个新对话分支<button type="button" onClick={() => setBranchMessageId('')}>取消</button></div>}
         <form className="composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
-          <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => submitChatOnEnter(event, () => void send())} placeholder={agentId || preference?.model ? '写下你正在想的事…' : '选择模型后开始对话'} disabled={busy} rows={2}/>
+          <textarea value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => submitChatOnEnter(event, () => void send())} placeholder={agentId || chosenModel ? '写下你正在想的事…' : '选择模型后开始对话'} disabled={busy} rows={2}/>
           <div className="composer-footer">
             <div className="composer-tools">
               <ChatCapabilitiesPicker key={composerKey} catalog={chatCatalog} selection={capabilitySelection}
                 onChange={(capabilities) => updateComposer({ capabilities })} canReset={!!agentId && !!preference?.capabilities && !!chatCatalog}
                 onReset={() => updateComposer({ capabilities: undefined })} loading={!catalogState || catalogState.loading}
-                error={catalogState?.error ?? ''} refresh={() => setCatalogRefresh((n) => n + 1)} disabled={busy || creatingSession}/>
+                error={catalogState?.error ?? ''} refresh={() => setCatalogRefresh((n) => n + 1)} disabled={busy}/>
               <ApprovalModePicker value={approvalMode}
                 onChange={(approval_mode) => updateComposer({ approval_mode })}
-                disabled={busy || creatingSession}/>
+                disabled={busy}/>
               <span className="mode-chip">{activeAgent?.mode === 'plan_execute' ? '◇ 计划执行' : '◉ 灵感对话'}</span>
             </div>
             <div className="send-tools">
               <span className="enter-hint">Enter 发送</span>
-              <ChatModelPicker key={composerKey} models={modelState.data} model={preference?.model}
+              <ChatModelPicker key={composerKey} models={modelState.data} model={chosenModel}
                 defaultName={activeAgent?.model_config_name || activeAgent?.model || undefined} onChange={(model) => updateComposer({ model })}
-                loading={modelState.loading} error={modelState.error} refresh={() => setModelRefresh((n) => n + 1)} disabled={busy || creatingSession}/>
-              <button className={`send-button ${busy ? 'stop-button' : ''}`} type={busy ? 'button' : 'submit'} onClick={busy ? () => activeController.current?.abort() : undefined} disabled={!busy && (!draft.trim() || historyLoading || creatingSession || !workspaceReady)} aria-label={busy ? '停止运行' : '发送'}>{busy ? '■' : '↑'}</button>
+                loading={modelState.loading} error={modelState.error} refresh={() => setModelRefresh((n) => n + 1)} disabled={busy}/>
+              <button className={`send-button ${busy ? 'stop-button' : ''}`} type={busy ? 'button' : 'submit'} onClick={busy ? () => activeController.current?.abort() : undefined} disabled={!busy && (!draft.trim() || historyLoading || !workspaceReady)} aria-label={busy ? '停止运行' : '发送'}>{busy ? '■' : '↑'}</button>
             </div>
           </div>
         </form>
         {isChatPage && <KnowledgeSearchPicker options={chatCatalog?.knowledge_bases ?? []} value={preference?.knowledge ?? EMPTY_KNOWLEDGE}
-          onChange={(knowledge) => updateComposer({ knowledge })} disabled={busy || creatingSession || !!catalogState?.loading}/>}
-        {isChatPage && <WorkspacePicker sessionId={sessionId} disabled={busy || creatingSession}
+          onChange={(knowledge) => updateComposer({ knowledge })} disabled={busy || !!catalogState?.loading}/>}
+        {isChatPage && <WorkspacePicker sessionId={sessionId} draftChoice={workspaceChoice} disabled={busy}
           onChoice={reportWorkspaceChoice} onError={reportWorkspaceError} onReady={reportWorkspaceReady} onWorkspace={reportWorkspaceView}/>}
         <div className="composer-caption">模型输出可能有误，重要信息请自行核实。</div>
       </div>
@@ -778,22 +812,27 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
   return <div className={`app-shell${agentId ? ' published-agent-chat' : ''}`}>
     <aside className="sidebar" aria-label={agentId ? 'Agent 本地对话' : '工作区导航'}>
       {agentId ? <div className="brand published-agent-brand"><div className="brand-mark">{Array.from(activeAgent?.name || 'A')[0]}</div><span>{activeAgent?.name || 'Agent'}</span></div> : <div className="brand"><div className="brand-mark">a</div><span>atelier<span className="brand-dot">.</span></span><span className="edition">LOCAL</span></div>}
-      <button className="new-chat" onClick={newChat} disabled={!canChat || busy || creatingSession}><span>＋</span> 新建对话</button>
+      <button className="new-chat" onClick={newChat} disabled={!canChat || busy}><span>＋</span> 新建对话</button>
       {!agentId && <>
       <div className="side-label">工作区</div>
       <button className={`nav-item ${isChatPage && !agentId ? 'active' : ''}`} onClick={() => navigate('/chat')}><span className="nav-icon">◉</span> 对话 <span className="nav-count">{!agentId && (sessions.length || '')}</span></button>
       <button className={`nav-item ${location.pathname.startsWith('/plugins') ? 'active' : ''}`} onClick={() => navigate('/plugins?tab=Model')}><span className="nav-icon">▦</span> 模型及插件库</button>
       <button className={`nav-item ${location.pathname === '/databases' ? 'active' : ''}`} onClick={() => navigate('/databases')}><span className="nav-icon">▤</span> 数据库</button>
       <button className={`nav-item ${location.pathname === '/knowledge-bases' ? 'active' : ''}`} onClick={() => navigate('/knowledge-bases')}><span className="nav-icon">▤</span> 知识库</button>
+      <button className={`nav-item ${matchPath('/knowledge-maps/:mapId?', location.pathname) ? 'active' : ''}`} onClick={() => navigate('/knowledge-maps')}><span className="nav-icon" aria-hidden="true">◫</span> 知识地图库</button>
       <button className="nav-item" disabled={!canChat} onClick={() => setShowMemory(true)}><span className="nav-icon">◇</span> 长期记忆</button>
       <button className={`nav-item ${location.pathname === '/scheduled-tasks' ? 'active' : ''}`} onClick={() => navigate('/scheduled-tasks')}><span className="nav-icon">◷</span> 定时任务</button>
+      <button className={`nav-item ${location.pathname === '/evaluations' ? 'active' : ''}`} onClick={() => navigate('/evaluations')}><span className="nav-icon">✓</span> 评测</button>
       <button className="nav-item" onClick={() => setShowLogs(true)}><span className="nav-icon">≋</span> 运行记录</button>
       <button className="nav-item" onClick={() => { setDataTransferStatus(''); setImportPreview(null); setShowDataTransfer(true); }}><span className="nav-icon">⇅</span> 备份与恢复</button>
       </>}
-      <div className="side-label session-label">{agentId ? '本地对话' : '最近对话'} <button aria-label="刷新对话" disabled={!canChat || busy || creatingSession} onClick={() => loadSessions().catch((e: Error) => setError(e.message))}>↻</button></div>
+      <div className="side-label session-label">{agentId ? '本地对话' : '最近对话'} <button aria-label="刷新对话" disabled={!canChat || busy} onClick={() => loadSessions().catch((e: Error) => setError(e.message))}>↻</button></div>
       <input className="session-search" aria-label="搜索历史对话" placeholder="⌕ 搜索对话…" value={sessionSearch} onChange={(event) => setSessionSearch(event.target.value)} />
       <div className="session-list">
-        {(sessionSearch.trim() ? searchHits.map((hit) => ({ id: hit.session_id, agent_id: hit.agent_id, title: hit.title })) : sessions).map((session) => <div key={session.id} className="session-row"><button className={`session-item ${session.id === sessionId ? 'selected' : ''}`} disabled={busy || creatingSession} onClick={() => selectSession(session.id)}><span className="session-bullet" />{session.title || '新对话'}</button><div className="session-actions"><button type="button" aria-label="重命名对话" onClick={() => renameSession(session)}>✎</button><button type="button" aria-label="删除对话" disabled={busy || creatingSession} onClick={() => deleteSession(session)}>×</button></div></div>)}
+        {(sessionSearch.trim() ? searchHits.map((hit) => ({ ...hit, id: hit.session_id, created_at: hit.session_created_at })) : sessions).map((session) => {
+          const label = sessionLabel(session);
+          return <div key={session.id} className="session-row"><button className={`session-item ${session.id === sessionId ? 'selected' : ''}`} title={label} disabled={busy} onClick={() => selectSession(session.id)}><span className="session-bullet" />{label}</button><div className="session-actions"><button type="button" aria-label="重命名对话" onClick={() => renameSession(session)}>✎</button><button type="button" aria-label="删除对话" disabled={busy} onClick={() => deleteSession(session)}>×</button></div></div>;
+        })}
         {!sessions.length && !sessionSearch && <div className="empty-sessions">你的对话会显示在这里</div>}{sessionSearch && !searchHits.length && <div className="empty-sessions">没有找到相关对话</div>}
       </div>
       {!agentId && <div className="sidebar-bottom"><div className="avatar">A</div><div className="profile"><strong>本地工作区</strong><span>个人空间</span></div><button className="icon-button" aria-label="设置" onClick={() => navigate('/plugins?tab=Model')}>⚙</button></div>}
@@ -807,8 +846,10 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
         <Route path="/agents/:agentId/config" element={<AgentConfigPage onSaved={saveAgentToList}/>}/>
         <Route path="/plugins" element={<PluginLibraryPage agents={agents} onConfigure={(id) => navigate(`/agents/${id}/config`)} onCreate={() => navigate('/agents/new')} onDelete={deleteAgent} onCatalogDeleted={() => loadAgents()}/>}/>
         <Route path="/knowledge-bases" element={<KnowledgeBasePage/>}/>
+        <Route path="/knowledge-maps/:mapId?" element={<KnowledgeMapsPage/>}/>
         <Route path="/databases" element={<DatabasePage/>}/>
         <Route path="/scheduled-tasks" element={<ScheduledTasksPage/>}/>
+        <Route path="/evaluations" element={<EvaluationsPage agents={agents}/>}/>
         <Route path="/chat" element={chatPage}/>
         <Route path="/agents/:agentId/chat" element={chatPage}/>
         <Route path="*" element={<Navigate to="/" replace/>}/>

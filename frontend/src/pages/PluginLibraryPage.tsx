@@ -5,10 +5,12 @@ import { AgentListPage, AgentListItem } from './AgentListPage';
 import { DifyPlugins } from '../../../backend/app/dify_plugins/ui/DifyPlugins';
 
 import { EmbeddingSettings } from '../components/EmbeddingSettings';
+import { isReadyChatModel } from '../ChatComposerOptions';
+import type { ModelOption } from '../ChatComposerOptions';
 
 type Tab = 'Embedding' | 'Model' | 'Agent' | 'Skill' | 'MCP' | 'Tool' | 'Docker 沙箱' | '第三方插件';
 type ThirdPartyTab = 'Dify' | 'DSH';
-type ModelConfig = { id: string; name: string; base_url: string; model: string; credential_configured: boolean; last_tested_at: string | null };
+type ModelConfig = ModelOption & { base_url: string };
 type Skill = { name: string; description: string };
 type LocalTool = { id: string; name: string; description: string; risk: string; status: string; source: string; error?: string; execution_mode?: 'sandbox' | 'windows_local'; windows_local_available?: boolean; source_sha256?: string };
 type MCPServer = { id: string; name: string; transport: string; url: string; command: string; args: string[]; connected: boolean; auto_connect: boolean; connection_error: string | null };
@@ -66,11 +68,13 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onC
   const [modelBaseUrl, setModelBaseUrl] = useState('');
   const [modelId, setModelId] = useState('');
   const [modelApiKey, setModelApiKey] = useState('');
+  const [makeWorkspaceDefault, setMakeWorkspaceDefault] = useState(false);
+  const [savingWorkspaceDefault, setSavingWorkspaceDefault] = useState(false);
   const [editingModelId, setEditingModelId] = useState('');
   const [modelTestingId, setModelTestingId] = useState('');
   const [modelCandidateStatus, setModelCandidateStatus] = useState<'idle' | 'testing' | 'passed'>('idle');
   const [modelSaving, setModelSaving] = useState(false);
-  const modelBusy = modelSaving || modelCandidateStatus === 'testing';
+  const modelBusy = modelSaving || savingWorkspaceDefault || modelCandidateStatus === 'testing';
   const needsModelKey = !models.find((model) => model.id === editingModelId)?.credential_configured;
   const [skills, setSkills] = useState<Skill[]>([]);
   const [tools, setTools] = useState<LocalTool[]>([]);
@@ -137,7 +141,7 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onC
   useEffect(() => { load().catch((reason: Error) => setError(reason.message)); }, []);
 
   const resetModelForm = () => {
-    setEditingModelId(''); setModelName(''); setModelBaseUrl(''); setModelId(''); setModelApiKey(''); setModelCandidateStatus('idle');
+    setEditingModelId(''); setModelName(''); setModelBaseUrl(''); setModelId(''); setModelApiKey(''); setMakeWorkspaceDefault(false); setModelCandidateStatus('idle');
   };
   const saveModel = async (event: FormEvent) => {
     event.preventDefault();
@@ -151,7 +155,7 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onC
         });
       } else {
         saved = await api<ModelConfig>('/models', {
-          method: 'POST', body: JSON.stringify({ name: modelName, base_url: modelBaseUrl, model: modelId, api_key: modelApiKey }),
+          method: 'POST', body: JSON.stringify({ name: modelName, base_url: modelBaseUrl, model: modelId, api_key: modelApiKey, is_workspace_default: makeWorkspaceDefault }),
         });
       }
     } catch (reason) {
@@ -160,9 +164,23 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onC
       setError((reason as Error).message);
       return;
     } finally { setModelSaving(false); }
-    setModels((items) => [...items.filter((item) => item.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)));
-    setMessage(`模型「${saved.name}」连接成功，API 密钥已安全保存。`);
+    setModels((items) => [...items.filter((item) => item.id !== saved.id).map((item) =>
+      saved.is_workspace_default ? { ...item, is_workspace_default: false } : item), saved].sort((a, b) => a.name.localeCompare(b.name)));
+    setMessage(`模型「${saved.name}」连接成功，API 密钥已安全保存。${saved.is_workspace_default ? '已设为工作区默认模型。' : ''}`);
     resetModelForm();
+  };
+  const changeWorkspaceDefault = async (item: ModelConfig) => {
+    if (modelBusy) return;
+    setSavingWorkspaceDefault(true); setError(''); setMessage('');
+    const clearing = item.is_workspace_default;
+    try {
+      await api(`/models/${item.id}/workspace-default`, { method: clearing ? 'DELETE' : 'PUT' });
+      setModels((items) => items.map((model) => ({ ...model,
+        is_workspace_default: clearing ? model.id !== item.id && model.is_workspace_default : model.id === item.id,
+      })));
+      setMessage(clearing ? '已取消工作区默认模型。' : `已将「${item.name}」设为工作区默认模型。`);
+    } catch (reason) { setError((reason as Error).message); }
+    finally { setSavingWorkspaceDefault(false); }
   };
   const testCandidateModel = async () => {
     if (modelBusy || !confirmModelTransport(modelBaseUrl)) return;
@@ -296,12 +314,16 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onC
     {activeTab === 'Embedding' && <EmbeddingSettings/>}
     {activeTab === 'Model' && <div className="plugin-list model-list">
       {modelMigrationWarnings.length > 0 && <div className="plugin-message error" role="alert">{modelMigrationWarnings.join(' ')}</div>}
-      <div className="plugin-list-head"><div><h2>模型连接</h2><p className="plugin-helper">模型可供工作区和多个智能体使用。API 密钥只在本机加密保存，不包含在备份中。</p></div></div>
+      <div className="plugin-list-head"><div><h2>模型连接</h2><p className="plugin-helper">工作区新建对话会预选默认模型，已有对话与 Agent 配置不受影响。API 密钥只在本机加密保存，不包含在备份中。</p></div></div>
       <form className="plugin-form model-form" onSubmit={saveModel} aria-busy={modelBusy}>
         <label>显示名称<input value={modelName} onChange={(event) => setModelName(event.target.value)} placeholder="例如：团队主力模型" required maxLength={100} disabled={modelBusy}/></label>
         <label>API Base URL<input type="url" value={modelBaseUrl} onChange={(event) => { setModelBaseUrl(event.target.value); setModelCandidateStatus('idle'); }} placeholder="https://api.example.com/v1" required disabled={modelBusy}/></label>
         <label>模型标识<input value={modelId} onChange={(event) => { setModelId(event.target.value); setModelCandidateStatus('idle'); }} placeholder="请输入服务商提供的模型标识" required maxLength={200} disabled={modelBusy}/></label>
         <label>API 密钥<input type="password" value={modelApiKey} onChange={(event) => { setModelApiKey(event.target.value); setModelCandidateStatus('idle'); }} placeholder={needsModelKey ? '请输入 API 密钥' : '留空表示继续使用当前密钥'} autoComplete="new-password" required={needsModelKey} disabled={modelBusy}/></label>
+        {!editingModelId && <label className="model-default-checkbox">
+          <input type="checkbox" checked={makeWorkspaceDefault} onChange={(event) => setMakeWorkspaceDefault(event.target.checked)} disabled={modelBusy}/>
+          设为工作区默认模型
+        </label>}
         {isRemoteHttp(modelBaseUrl) && <p className="plugin-security-warning">此地址使用 HTTP，密钥和请求内容不会加密。建议改用 HTTPS。</p>}
         {modelCandidateStatus === 'passed' && <p className="plugin-helper" role="status">模型连接测试成功。此表单的改动尚未保存。</p>}
         <div className="model-form-actions">
@@ -312,8 +334,17 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onC
       </form>
       {models.map((item) => <article className="plugin-card model-card" key={item.id}>
         <div className="model-card-main"><strong>{item.name}</strong><small>{item.base_url}</small><small>{item.model}</small></div>
-        <div className="model-card-status"><span className={`model-credential ${item.credential_configured ? 'configured' : 'missing'}`}>{item.credential_configured ? '凭据已配置' : '待配置凭据'}</span><small>{item.last_tested_at ? `已测试 · ${new Date(item.last_tested_at).toLocaleString()}` : '尚未测试连接'}</small></div>
-        <div className="model-card-actions"><button type="button" disabled={!item.credential_configured || modelTestingId === item.id} onClick={() => testModel(item)}>{modelTestingId === item.id ? '测试中…' : '测试连接'}</button><button type="button" disabled={modelBusy} onClick={() => editModel(item)}>编辑</button><button type="button" className="danger-button" disabled={modelBusy} onClick={() => deleteModel(item)}>删除</button></div>
+        <div className="model-card-status">
+          <span className={`model-credential ${item.credential_configured ? 'configured' : 'missing'}`}>{item.credential_configured ? '凭据已配置' : '待配置凭据'}</span>
+          {item.is_workspace_default && <span className="model-credential configured">工作区默认</span>}
+          <small>{item.last_tested_at ? `已测试 · ${new Date(item.last_tested_at).toLocaleString()}` : '尚未测试连接'}</small>
+        </div>
+        <div className="model-card-actions">
+          <button type="button" disabled={modelBusy || (!item.is_workspace_default && !isReadyChatModel(item))} onClick={() => void changeWorkspaceDefault(item)}>{item.is_workspace_default ? '取消默认' : '设为默认'}</button>
+          <button type="button" disabled={modelBusy || !item.credential_configured || modelTestingId === item.id} onClick={() => testModel(item)}>{modelTestingId === item.id ? '测试中…' : '测试连接'}</button>
+          <button type="button" disabled={modelBusy} onClick={() => editModel(item)}>编辑</button>
+          <button type="button" className="danger-button" disabled={modelBusy} onClick={() => deleteModel(item)}>删除</button>
+        </div>
       </article>)}
       {!models.length && <p className="plugin-empty">尚未配置模型。添加并测试连接后，即可在 Agent 配置中选择。</p>}
     </div>}

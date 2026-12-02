@@ -30,6 +30,7 @@ class ModelConfigCreate(BaseModel):
     base_url: str = Field(min_length=1, max_length=2048)
     model: str = Field(min_length=1, max_length=200)
     api_key: str = Field(min_length=1, max_length=4096, repr=False)
+    is_workspace_default: bool = False
 
     @field_validator("name", "base_url", "model")
     @classmethod
@@ -70,6 +71,7 @@ class ModelConfigResponse(BaseModel):
     base_url: str
     model: str
     credential_configured: bool
+    is_workspace_default: bool
     last_tested_at: datetime | None = None
     created_at: datetime
     updated_at: datetime

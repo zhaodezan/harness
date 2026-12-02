@@ -47,6 +47,11 @@ from backend.app.routes.health import router as health_router
 from backend.app.routes.logs import router as logs_router
 from backend.app.routes.sandbox import router as sandbox_router
 from backend.app.routes.knowledge_bases import router as knowledge_bases_router
+from backend.app.knowledge_maps.jobs import MapJobs
+from backend.app.routes.knowledge_maps import router as knowledge_maps_router
+from backend.app.routes.map_imports import router as map_imports_router
+from backend.app.routes.map_links import router as map_links_router
+from backend.app.routes.map_transfer import router as map_transfer_router
 from backend.app.routes.embedding import router as embedding_router
 from backend.app.routes.memories import router as memories_router
 from backend.app.routes.sessions import router as sessions_router
@@ -124,6 +129,7 @@ def create_app(
     dify_marketplace: Marketplace | None = None,
     dify_runner: DockerRunner | None = None,
     knowledge_embedder=None,
+    enable_evaluations: bool = True,
 ) -> FastAPI:
     resolved_data_dir = Path(data_dir).expanduser() if data_dir is not None else get_data_dir()
     resolved_database_path = (
@@ -181,11 +187,20 @@ def create_app(
         application.state.knowledge_indexer = KnowledgeIndexer(resolved_database_path, resolved_data_dir, application.state.knowledge_embedding)
         application.state.knowledge_search = KnowledgeSearch(resolved_database_path, resolved_data_dir, application.state.knowledge_embedding)
         application.state.knowledge_indexer.start()
+        application.state.map_jobs = MapJobs(application.state)
+        application.state.map_jobs.start()
+        if enable_evaluations:
+            from backend.app.evaluation.service import EvaluationService
+
+            application.state.evaluation_service = EvaluationService(resolved_database_path)
         maintenance_task = asyncio.create_task(maintain_data())
         try:
             await application.state.mcp_connections.restore()
             yield
         finally:
+            if enable_evaluations:
+                await application.state.evaluation_service.close()
+            await application.state.map_jobs.close()
             await application.state.knowledge_embedding.close()
             await application.state.knowledge_indexer.close()
             await application.state.scheduler.stop()
@@ -289,7 +304,15 @@ def create_app(
     application.include_router(logs_router)
     application.include_router(sandbox_router)
     application.include_router(knowledge_bases_router)
+    application.include_router(knowledge_maps_router)
+    application.include_router(map_imports_router)
+    application.include_router(map_links_router)
+    application.include_router(map_transfer_router)
     application.include_router(embedding_router)
+    if enable_evaluations:
+        from backend.app.routes.evaluations import router as evaluations_router
+
+        application.include_router(evaluations_router)
     application.include_router(databases_router)
     application.include_router(scheduled_tasks_router)
     application.include_router(memories_router)
@@ -321,7 +344,9 @@ def create_app(
             and bool(segments[1])
             and segments[2] in {"config", "chat"}
         )
-        if frontend_path in {"chat", "agents", "agents/new", "plugins", "knowledge-bases", "databases", "scheduled-tasks"} or is_agent_page:
+        is_map_page = (segments[0] == 'knowledge-maps' and
+                       (len(segments) == 1 or (len(segments) == 2 and bool(segments[1]))))
+        if frontend_path in {"chat", "agents", "agents/new", "plugins", "knowledge-bases", "databases", "scheduled-tasks", "evaluations"} or is_agent_page or is_map_page:
             return frontend_index()
         raise HTTPException(status_code=404, detail="Not Found")
 

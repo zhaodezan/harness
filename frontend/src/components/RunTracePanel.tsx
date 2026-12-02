@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react';
 import { traceSummary } from '../runTrace';
 import type { RunTrace, TracePreview } from '../runTrace';
+import { KnowledgeTraceOutput } from './KnowledgeTraceOutput';
 import './RunTracePanel.css';
 
 const statusLabels: Record<string, string> = {
   running: '进行中', working: '进行中', completed: '已完成', failed: '失败',
   waiting: '等待确认', approved: '已批准', rejected: '已拒绝', cancelled: '已停止',
   canceled: '已停止', stopped: '已停止', interrupted: '已中断', warning: '有警告', empty: '无结果',
+  partial: '部分可用', degraded: '已降级', unavailable: '不可用',
 };
 
 type Props = {
@@ -39,6 +41,7 @@ export function RunTracePanel({ events, loading, error, onRetry, children }: Pro
       {children}
       {events.length > 0 && <ol className="trace-list">{events.map((item, index) => {
         const details = item.tool_details;
+        const knowledgeOutput = item.event_type === 'knowledge_retrieval' ? details?.knowledge_output : undefined;
         const row = <>
           <i className={['failed', 'rejected', 'warning'].includes(item.status) ? 'failed' : ''} aria-hidden="true"/>
           <span>{traceSummary(item)}</span><small>{statusLabels[item.status] ?? item.status}</small>
@@ -49,7 +52,10 @@ export function RunTracePanel({ events, loading, error, onRetry, children }: Pro
             <dl className="trace-event-details">
               <dt>工具名</dt><dd><code>{details.tool_name}</code></dd>
               <PreviewField label="输入" preview={details.input}/>
-              {details.output && <PreviewField label="输出" preview={details.output}/>}
+              {knowledgeOutput ? <>
+                <dt>完整输出</dt>
+                <dd><KnowledgeTraceOutput output={knowledgeOutput} statusLabel={statusLabels[knowledgeOutput.status] ?? knowledgeOutput.status}/></dd>
+              </> : details.output && <PreviewField label={item.event_type === 'knowledge_retrieval' ? '简要输出' : '输出'} preview={details.output}/>}
               {details.error && <PreviewField label="错误" preview={details.error}/>}
             </dl>
           </details> : <div className="trace-event-row">{row}</div>}

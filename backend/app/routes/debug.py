@@ -88,10 +88,12 @@ def open_debug_source(agent_id: str, base_id: str, document_id: str, revision: i
 
 @router.post("/{agent_id}/debug")
 async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
-    await validate_execution_mode(
-        request,
-        payload.workspace.execution_mode if payload.workspace else 'local',
-    )
+    return await prepare_debug_run(agent_id, payload, request)
+
+
+async def prepare_debug_run(agent_id: str, payload: DebugRequest, request: Request, *, evaluation=False):
+    if not evaluation:
+        await validate_execution_mode(request, payload.workspace.execution_mode if payload.workspace else 'local')
     config = payload.config
     with database_connection(request.app.state.database_path) as connection:
         agent_exists = connection.execute("SELECT 1 FROM agents WHERE id=?", (agent_id,)).fetchone()
@@ -123,7 +125,7 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(error)) from None
     messages.extend(item.model_dump() for item in payload.messages)
     registry = request.app.state.tool_registry
-    registered_tools = filter_tools_for_agent(
+    registered_tools = [] if evaluation else filter_tools_for_agent(
         registry.list(), config.selected_mcp_tools, config.selected_local_tools,
         config.selected_database_connections,
     )
@@ -131,20 +133,22 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
     skill_tool = skill_resource_tool(registered_tools) if skill_context.loaded else None
     if skill_tool:
         registered_tools.append(skill_tool)
-    script_tool = skill_script_tool(registered_tools) if skill_context.loaded else None
+    script_tool = skill_script_tool(registered_tools) if skill_context.loaded and not evaluation else None
     if script_tool:
         registered_tools.append(script_tool)
-    with database_connection(request.app.state.database_path) as connection:
-        agent_row = connection.execute("SELECT selected_agents_json,sandbox_code_enabled FROM agents WHERE id=?", (agent_id,)).fetchone()
-        workspace = debug_workspace(
-            connection, request, payload.workspace,
-            sandbox_validated_mode=(
-                payload.workspace.execution_mode
-                if payload.workspace and payload.workspace.execution_mode == 'sandbox'
-                else None
-            ),
-        )
-        model_rounds = ModelRoundCounter(config.max_rounds)
+    agent_row = workspace = None
+    if not evaluation:
+        with database_connection(request.app.state.database_path) as connection:
+            agent_row = connection.execute("SELECT selected_agents_json,sandbox_code_enabled FROM agents WHERE id=?", (agent_id,)).fetchone()
+            workspace = debug_workspace(
+                connection, request, payload.workspace,
+                sandbox_validated_mode=(
+                    payload.workspace.execution_mode
+                    if payload.workspace and payload.workspace.execution_mode == 'sandbox'
+                    else None
+                ),
+            )
+    model_rounds = ModelRoundCounter(config.max_rounds)
     cli_tool = None
     if script_tool and skill_cli_enabled(request.app.state, workspace):
         cli_tool = skill_cli_tool(registered_tools)
@@ -152,9 +156,11 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
     saved_agents = set(json.loads(agent_row["selected_agents_json"] or "[]")) if agent_row else set()
     allowed_agents = [target for target in config.selected_agents if target in saved_agents]
     code_enabled = bool(config.sandbox_code_enabled and agent_row and agent_row["sandbox_code_enabled"])
-    delegation_tool, _ = request.app.state.a2a_service.create_delegate_tool(
-        agent_id, allowed_agents, registered_tools
-    )
+    delegation_tool = None
+    if not evaluation:
+        delegation_tool, _ = request.app.state.a2a_service.create_delegate_tool(
+            agent_id, allowed_agents, registered_tools
+        )
     if delegation_tool:
         registered_tools.append(delegation_tool)
     code_tool = sandbox_code_tool(registered_tools, mode=workspace['execution_mode']) if code_enabled else None
@@ -193,6 +199,7 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                     *messages,
                 ]
                 plan_parts = []
+                reported_usage = None
                 model_rounds.start_call()
                 async for planning_event in stream_chat_events(
                     request.app.state.http_client, base_url=model["base_url"], model=model["model"],
@@ -200,6 +207,10 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                 ):
                     if planning_event["type"] == "text":
                         plan_parts.append(planning_event["text"])
+                    elif evaluation and planning_event['type'] == 'usage':
+                        reported_usage = planning_event
+                if evaluation:
+                    yield _frame('usage', reported_usage or {})
                 plan_text = "".join(plan_parts).strip()
                 try:
                     steps = parse_plan_steps(plan_text)
@@ -217,6 +228,7 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                 while True:
                     model_rounds.start_call()
                     calls = []
+                    reported_usage = None
                     async for event in stream_chat_events(
                         request.app.state.http_client, base_url=model["base_url"], model=model["model"],
                         api_key=api_key, messages=execution_messages, tools=provider_tools,
@@ -229,6 +241,10 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                             for call in calls:
                                 call["provider_name"] = call["name"]
                                 call["name"] = reverse_names.get(call["name"], "")
+                        elif evaluation and event['type'] == 'usage':
+                            reported_usage = event
+                    if evaluation:
+                        yield _frame('usage', reported_usage or {})
                     if not calls:
                         break
                     execution_messages.append({
@@ -243,14 +259,16 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                             result = await knowledge.search(call['arguments'], execution_messages)
                             execution_messages.append({'role': 'tool', 'tool_call_id': call['id'],
                                                        'content': json.dumps(result, ensure_ascii=False)})
-                            yield trace('knowledge_retrieval', result['status'], knowledge.trace_summary(result))
+                            yield trace('knowledge_retrieval', result['status'], knowledge.trace_summary(result),
+                                        tool_name=knowledge_tool['name'],
+                                        tool_details=knowledge.trace_details(call['arguments'], result))
                             continue
                         tool_name = call['name'] or '未知工具'
                         display_arguments = (skill_cli_display_arguments(call['arguments'])
                                              if cli_tool is not None and definition is cli_tool else call['arguments'])
                         yield trace("tool_started", "running", f"收到工具调用：{tool_name}")
-                        if definition is None:
-                            result = {"error": "Tool 未注册、未经授权或已禁用"}
+                        if definition is None or (evaluation and definition is not skill_tool):
+                            result = {"error": "评测策略不允许此工具" if evaluation else "Tool 未注册、未经授权或已禁用"}
                         else:
                             database_authorized = True
                             if (definition.get("plugin_id") or "").startswith("database:"):
@@ -316,6 +334,11 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
                                     skill = skill_context.loaded.get(skill_name) if isinstance(skill_name, str) else None
                                     if skill is None:
                                         raise ValueError("资源不属于当前 Agent 已加载的 Skill")
+                                    if evaluation:
+                                        with database_connection(request.app.state.database_path) as connection:
+                                            saved = connection.execute('SELECT selected_skills_json FROM agents WHERE id=?', (agent_id,)).fetchone()
+                                        if saved is None or json.loads(saved[0]) != config.selected_skills:
+                                            raise PermissionError('Agent 的 Skill 授权已变更')
                                     result = {"result": await asyncio.to_thread(
                                         read_skill_resource, skill, call["arguments"].get("path")
                                     )}

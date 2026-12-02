@@ -1,0 +1,768 @@
+diff --git a/backend/app/db.py b/backend/app/db.py
+index 77accca..6b76504 100644
+--- a/backend/app/db.py
++++ b/backend/app/db.py
+@@ -4,7 +4,7 @@ from collections.abc import Iterator
+ from contextlib import contextmanager
+ 
+ 
+-SCHEMA_VERSION = 26
++SCHEMA_VERSION = 27
+ 
+ 
+ def connect_database(database_path: str | Path) -> sqlite3.Connection:
+@@ -515,6 +515,16 @@ def initialize_database(database_path: str | Path) -> None:
+                 connection.execute("INSERT INTO schema_migrations(version) VALUES (26)")
+             connection.commit()
+ 
++        if 27 not in applied:
++            connection.execute("BEGIN IMMEDIATE")
++            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=27").fetchone() is None:
++                connection.execute(
++                    "ALTER TABLE agents ADD COLUMN model_binding_cleared INTEGER NOT NULL DEFAULT 0 "
++                    "CHECK (model_binding_cleared IN (0, 1))"
++                )
++                connection.execute("INSERT INTO schema_migrations(version) VALUES (27)")
++            connection.commit()
++
+ 
+ def _allow_workspace_sessions(connection: sqlite3.Connection) -> None:
+     # Changing nullability requires a table rebuild. Disable cascading while the
+diff --git a/backend/app/main.py b/backend/app/main.py
+index ba61a93..b2b3af5 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -51,6 +51,10 @@ from backend.app.routes.memories import router as memories_router
+ from backend.app.routes.sessions import router as sessions_router
+ from backend.app.routes.workspaces import router as workspaces_router
+ from backend.app.secrets import SecretStore, SystemSecretStore
++from backend.app.dify_plugins.docker import DockerRunner
++from backend.app.dify_plugins.manager import DifyPluginManager
++from backend.app.dify_plugins.marketplace import Marketplace
++from backend.app.dify_plugins.routes import router as dify_plugins_router
+ from backend.app.settings import get_data_dir
+ 
+ 
+@@ -60,6 +64,8 @@ def create_app(
+     http_transport: httpx.AsyncBaseTransport | None = None,
+     secret_store: SecretStore | None = None,
+     data_dir: str | Path | None = None,
++    dify_marketplace: Marketplace | None = None,
++    dify_runner: DockerRunner | None = None,
+ ) -> FastAPI:
+     resolved_data_dir = Path(data_dir).expanduser() if data_dir is not None else get_data_dir()
+     resolved_database_path = (
+@@ -84,6 +90,13 @@ def create_app(
+         application.state.http_client = httpx.AsyncClient(
+             transport=http_transport, timeout=httpx.Timeout(120.0)
+         )
++        application.state.dify_marketplace = dify_marketplace or Marketplace(application.state.http_client)
++        application.state.dify_runner = dify_runner or DockerRunner()
++        application.state.dify_manager = DifyPluginManager(
++            resolved_data_dir / 'dify-plugins', application.state.tool_registry,
++            application.state.secret_store, application.state.dify_runner, application.state.dify_marketplace,
++        )
++        await application.state.dify_manager.restore()
+         application.state.a2a_service = A2AService(resolved_database_path)
+         application.state.agent_task_runner = AgentTaskRunner(application, application.state.a2a_service)
+         application.state.a2a_service.runner = application.state.agent_task_runner
+@@ -118,8 +131,8 @@ def create_app(
+ 
+     @application.exception_handler(RequestValidationError)
+     async def validation_error(request: Request, error: RequestValidationError):
+-        if request.url.path == '/api/models' or request.url.path.startswith('/api/models/'):
+-            # FastAPI's default validation response includes the rejected input.
++        if request.url.path == '/api/models' or request.url.path.startswith('/api/models/') or request.url.path.startswith('/api/dify-plugins/'):
++            # The default validation response includes rejected input; credentials must never be echoed.
+             details = [{key: item[key] for key in ('loc', 'msg', 'type')} for item in error.errors()]
+             return JSONResponse(status_code=422, content={'detail': details})
+         return await request_validation_exception_handler(request, error)
+@@ -165,14 +178,31 @@ def create_app(
+ 
+     @application.middleware("http")
+     async def protect_local_origin(request: Request, call_next):
+-        if request.url.path == "/api/data/import":
++        if request.url.path == "/api/data/import" or request.url.path.startswith("/api/dify-plugins/preview/file"):
+             content_length = request.headers.get("content-length")
+-            if content_length:
+-                try:
+-                    if int(content_length) > 10 * 1024 * 1024:
+-                        return PlainTextResponse("导入文件不能大于 10 MB。", status_code=413)
+-                except ValueError:
+-                    return PlainTextResponse("请求长度无效。", status_code=400)
++            try:
++                limit = 10 * 1024 * 1024 if request.url.path == "/api/data/import" else 16 * 1024 * 1024 + 64 * 1024
++                if content_length:
++                    if int(content_length) > limit:
++                        message = "导入文件不能大于 10 MB。" if request.url.path == "/api/data/import" else "插件上传请求不能大于 16 MB。"
++                        return PlainTextResponse(message, status_code=413)
++                elif request.url.path.startswith("/api/dify-plugins/preview/file"):
++                    # Multipart parsing otherwise spools UploadFile before the route can enforce its limit.
++                    body = bytearray()
++                    async for chunk in request.stream():
++                        body.extend(chunk)
++                        if len(body) > limit:
++                            return PlainTextResponse("插件上传请求不能大于 16 MB。", status_code=413)
++                    sent = False
++                    async def receive_buffered():
++                        nonlocal sent
++                        if sent:
++                            return {"type": "http.disconnect"}
++                        sent = True
++                        return {"type": "http.request", "body": bytes(body), "more_body": False}
++                    request._receive = receive_buffered
++            except ValueError:
++                return PlainTextResponse("请求长度无效。", status_code=400)
+         host = request.url.hostname or ""
+         if host not in {"localhost", "127.0.0.1", "::1", "testserver"}:
+             return PlainTextResponse("仅允许通过本机地址访问。", status_code=403)
+@@ -208,6 +238,7 @@ def create_app(
+     application.include_router(databases_router)
+     application.include_router(scheduled_tasks_router)
+     application.include_router(memories_router)
++    application.include_router(dify_plugins_router)
+ 
+     frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+     assets_dir = frontend_dist / "assets"
+diff --git a/backend/app/model_migrations.py b/backend/app/model_migrations.py
+index 366630c..09e1c87 100644
+--- a/backend/app/model_migrations.py
++++ b/backend/app/model_migrations.py
+@@ -11,7 +11,8 @@ def migrate_legacy_models(database_path: str | Path, secret_store: SecretStore)
+     warnings: list[str] = []
+     with database_connection(database_path) as connection:
+         agents = connection.execute(
+-            "SELECT id,name,base_url,model,model_config_id FROM agents ORDER BY rowid"
++            # A cleared binding is intentional, not a pending legacy migration.
++            "SELECT id,name,base_url,model,model_config_id FROM agents WHERE model_binding_cleared=0 ORDER BY rowid"
+         ).fetchall()
+         for agent in agents:
+             legacy = connection.execute(
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 3952b8e..08eca2b 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -152,9 +152,9 @@ class AgentResponse(BaseModel):
+     id: str
+     name: str
+     provider: str
+-    model_config_id: str
+-    model: str
+-    model_config_name: str
++    model_config_id: str | None
++    model: str | None
++    model_config_name: str | None
+     system_prompt: str
+     mode: str
+     context_window: int
+diff --git a/backend/app/routes/agents.py b/backend/app/routes/agents.py
+index 782fdcf..c9fc697 100644
+--- a/backend/app/routes/agents.py
++++ b/backend/app/routes/agents.py
+@@ -204,6 +204,7 @@ def update_agent(
+             raise HTTPException(status_code=422, detail="请提供有效的更新内容")
+         if "model_config_id" in updates and updates["model_config_id"] != current["model_config_id"]:
+             _validate_model_assignment(connection, updates["model_config_id"], request)
++            updates["model_binding_cleared"] = 0
+         assignments = ", ".join(f"{field} = ?" for field in updates)
+         values = [*updates.values(), agent_id]
+         cursor = connection.execute(
+diff --git a/backend/app/routes/data_transfer.py b/backend/app/routes/data_transfer.py
+index 064c8a8..b02487f 100644
+--- a/backend/app/routes/data_transfer.py
++++ b/backend/app/routes/data_transfer.py
+@@ -117,7 +117,7 @@ def preview_import(payload: ImportPayload, request: Request):
+     warnings = []
+     if payload.secrets_included:
+         warnings.append("文件声明包含凭据，但出于安全原因不会导入任何密钥。")
+-    if payload.models or payload.agents:
++    if payload.models or (payload.format_version == 1 and payload.agents):
+         warnings.append("Model API 密钥不会包含在备份中；导入后需在 Model 页重新配置凭据并测试连接。")
+     if payload.database_connections:
+         warnings.append("备份中的数据库连接不包含密码；恢复后请重新设置凭据并测试。SQLite 文件路径需确认仍有效。")
+@@ -157,12 +157,10 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
+     imported_database_configs: list[dict] = []
+     imported_knowledge_documents = 0
+     imported_model_count = 0
+-    import_warnings = ["导入的 Model 不包含 API 密钥；请在 Model 页重新配置凭据并测试连接。"] if payload.models or payload.agents else []
++    import_warnings = ["导入的 Model 不包含 API 密钥；请在 Model 页重新配置凭据并测试连接。"] if payload.models or (payload.format_version == 1 and payload.agents) else []
+     for agent in payload.agents:
+         if not isinstance(agent.get("name"), str) or not agent["name"].strip():
+             raise HTTPException(status_code=422, detail="导入文件中的智能体名称无效")
+-    if payload.format_version == 2 and not payload.models and payload.agents:
+-        raise HTTPException(status_code=422, detail="v2 备份包含 Agent，但没有 Model 配置")
+     try:
+         with database_connection(request.app.state.database_path) as connection:
+             for knowledge_base in payload.knowledge_bases:
+@@ -322,9 +320,12 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
+                     raise HTTPException(status_code=422, detail="导入文件中的 Skills 设置无效")
+                 if payload.format_version == 2:
+                     old_model_id = agent.get("model_config_id")
+-                    if not isinstance(old_model_id, str) or old_model_id not in model_map:
++                    if "model_config_id" in agent and old_model_id is None:
++                        new_model_id = None
++                    elif isinstance(old_model_id, str) and old_model_id in model_map:
++                        new_model_id = model_map[old_model_id]
++                    else:
+                         raise HTTPException(status_code=422, detail="Agent 引用了不存在的 Model 配置")
+-                    new_model_id = model_map[old_model_id]
+                 else:
+                     old_model_id = agent.get("model_config_id")
+                     if isinstance(old_model_id, str) and old_model_id in model_map:
+@@ -341,8 +342,8 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
+                         )
+                         imported_model_count += 1
+                 connection.execute(
+-                    "INSERT INTO agents(id,name,provider,base_url,model,system_prompt,mode,context_window,skill_directory,selected_skills_json,selected_agents_json,sandbox_code_enabled,max_rounds,selected_mcp_tools_json,selected_local_tools_json,selected_knowledge_bases_json,selected_database_connections_json,prompt_variables_json,model_config_id) "
+-                    "VALUES(?,?,?,'','',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
++                    "INSERT INTO agents(id,name,provider,base_url,model,system_prompt,mode,context_window,skill_directory,selected_skills_json,selected_agents_json,sandbox_code_enabled,max_rounds,selected_mcp_tools_json,selected_local_tools_json,selected_knowledge_bases_json,selected_database_connections_json,prompt_variables_json,model_config_id,model_binding_cleared) "
++                    "VALUES(?,?,?,'','',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (new_agent_id, agent["name"].strip(), agent.get("provider", "openai_compatible"),
+                      agent.get("system_prompt", ""), agent.get("mode", "react"),
+                      agent.get("context_window", 32768), agent.get("skill_directory", ""),
+@@ -350,7 +351,7 @@ def import_data(payload: ImportPayload, request: Request, background_tasks: Back
+                      agent.get("max_rounds", 500), json.dumps(selected_mcp), json.dumps(selected_local),
+                      json.dumps([knowledge_base_map[item] for item in selected_knowledge_bases]),
+                      json.dumps([database_map[item] for item in selected_database_connections]),
+-                     json.dumps(agent.get("prompt_variables", {})), new_model_id),
++                     json.dumps(agent.get("prompt_variables", {})), new_model_id, int(new_model_id is None)),
+                 )
+ 
+             for new_agent_id, old_targets in selected_agents_by_agent.items():
+diff --git a/backend/app/routes/models.py b/backend/app/routes/models.py
+index 23295d5..d5b04f7 100644
+--- a/backend/app/routes/models.py
++++ b/backend/app/routes/models.py
+@@ -254,16 +254,12 @@ async def test_model_connection(model_id: str, request: Request):
+ @router.delete("/{model_id}", status_code=status.HTTP_204_NO_CONTENT)
+ def delete_model(model_id: str, request: Request):
+     with database_connection(request.app.state.database_path) as connection:
+-        model = connection.execute("SELECT name FROM model_configs WHERE id=?", (model_id,)).fetchone()
+-        if model is None:
++        connection.execute(
++            "UPDATE agents SET model_config_id=NULL, model_binding_cleared=1, updated_at=CURRENT_TIMESTAMP "
++            "WHERE model_config_id=?", (model_id,),
++        )
++        if connection.execute("DELETE FROM model_configs WHERE id=?", (model_id,)).rowcount == 0:
+             raise HTTPException(status_code=404, detail="Model 配置不存在")
+-        references = connection.execute(
+-            "SELECT name FROM agents WHERE model_config_id=? ORDER BY name", (model_id,)
+-        ).fetchall()
+-        if references:
+-            names = ", ".join(row["name"] for row in references)
+-            raise HTTPException(status_code=409, detail=f"Model 正被以下 Agent 使用：{names}")
+-        connection.execute("DELETE FROM model_configs WHERE id=?", (model_id,))
+     try:
+         request.app.state.secret_store.delete(f"model:{model_id}:api_key")
+     except Exception:
+diff --git a/backend/app/routes/skills.py b/backend/app/routes/skills.py
+index 8609eac..a375d7f 100644
+--- a/backend/app/routes/skills.py
++++ b/backend/app/routes/skills.py
+@@ -37,15 +37,20 @@ async def import_skill(request: Request, file: UploadFile = File(...)):
+ @router.delete("/{skill_name}", status_code=204)
+ def delete_skill(skill_name: str, request: Request):
+     with database_connection(request.app.state.database_path) as connection:
+-        agents = connection.execute("SELECT name, selected_skills_json FROM agents").fetchall()
+-    references = [
+-        row["name"] for row in agents
+-        if skill_name in json.loads(row["selected_skills_json"] or "[]")
+-    ]
+-    if references:
+-        raise HTTPException(status_code=409, detail=f"Skill 正被智能体使用：{', '.join(references)}")
+-    if not request.app.state.plugin_store.delete_skill(skill_name):
+-        raise HTTPException(status_code=404, detail="Skill 不存在")
++        connection.execute("BEGIN IMMEDIATE")
++        for agent in connection.execute("SELECT id, selected_skills_json FROM agents").fetchall():
++            selected = json.loads(agent["selected_skills_json"] or "[]")
++            if skill_name in selected:
++                connection.execute(
++                    "UPDATE agents SET selected_skills_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
++                    (json.dumps([name for name in selected if name != skill_name]), agent["id"]),
++                )
++        try:
++            deleted = request.app.state.plugin_store.delete_skill(skill_name)
++        except OSError:
++            raise HTTPException(status_code=500, detail="无法删除 Skill 目录，未更改 Agent 的 Skill 选择") from None
++        if not deleted:
++            raise HTTPException(status_code=404, detail="Skill 不存在")
+     return None
+ 
+ 
+diff --git a/backend/app/runtime/chat_options.py b/backend/app/runtime/chat_options.py
+index d5a729e..ec511b7 100644
+--- a/backend/app/runtime/chat_options.py
++++ b/backend/app/runtime/chat_options.py
+@@ -26,11 +26,13 @@ def chat_options(connection, state, agent=None):
+         row["id"]: row["name"] for row in connection.execute("SELECT id, name FROM mcp_servers WHERE enabled=1")
+         if row["id"] in state.mcp_manager.servers
+     }
++    selected_dify_tools = set(json.loads(agent['selected_local_tools_json'] or '[]')) if agent is not None else set()
+     options = {key: [] for key in ChatCapabilities.model_fields}
+     for tool in state.tool_registry.list():
+         tool_id = tool.get("plugin_id") or ""
+-        if tool_id in local_ids:
+-            options["local_tools"].append({"id": tool_id, "name": tool["name"]})
++        if tool_id in local_ids or tool_id.startswith('dify:'):
++            if not tool_id.startswith('dify:') or agent is not None and tool_id in selected_dify_tools:
++                options["local_tools"].append({"id": tool_id, "name": tool["name"]})
+         elif tool_id.startswith("mcp:"):
+             parts = tool_id.split(":", 2)
+             if len(parts) == 3 and parts[1] in mcp_names:
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 07409fe..cde2ac7 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -21,7 +21,7 @@ import { ScheduledTasksPage } from './pages/ScheduledTasksPage';
+ import { WorkspacePicker } from './components/WorkspacePicker';
+ import type { WorkspaceChoice } from './components/WorkspacePicker';
+ 
+-type Agent = { id: string; name: string; model: string; model_config_name?: string; mode: string; base_url?: string; system_prompt?: string; context_window?: number; max_rounds?: number; skill_directory?: string; selected_skills?: string[]; prompt_variables?: Record<string, string>; input_rate_per_million?: number | null; output_rate_per_million?: number | null };
++type Agent = { id: string; name: string; model: string | null; model_config_name?: string | null; mode: string; base_url?: string; system_prompt?: string; context_window?: number; max_rounds?: number; skill_directory?: string; selected_skills?: string[]; prompt_variables?: Record<string, string>; input_rate_per_million?: number | null; output_rate_per_million?: number | null };
+ type PromptVersion = { id: string; content: string; created_at: string };
+ type Session = { id: string; agent_id: string | null; title: string };
+ type Message = { id: string; role: string; content: string; run_id?: string; plan?: string; images?: ChatImage[] };
+@@ -35,7 +35,7 @@ type MCPTool = { name: string; description: string; risk: string };
+ type MCPTransport = 'stdio' | 'sse' | 'streamable_http';
+ type MCPServer = { id: string; name: string; transport: string; url: string; command: string; args: string[]; cwd: string; connected: boolean };
+ type SkillSummary = { name: string; description: string };
+-type StartupStatus = { completed: boolean; agent: { id: string; name: string; model: string } | null };
++type StartupStatus = { completed: boolean; agent: { id: string; name: string; model: string | null } | null };
+ type DiagnosticCheck = { name: string; ok: boolean; detail: string };
+ type ImportPreview = { payload: Record<string, unknown>; agents: number; sessions: number; messages: number; memories: number; mcp_servers: number; mcp_name_conflicts: string[]; warnings: string[] };
+ 
+@@ -692,7 +692,7 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
+             <div className="send-tools">
+               <span className="enter-hint">Enter 发送</span>
+               <ChatModelPicker key={composerKey} models={modelState.data} model={preference?.model}
+-                defaultName={activeAgent?.model_config_name || activeAgent?.model} onChange={(model) => updateComposer({ model })}
++                defaultName={activeAgent?.model_config_name || activeAgent?.model || undefined} onChange={(model) => updateComposer({ model })}
+                 loading={modelState.loading} error={modelState.error} refresh={() => setModelRefresh((n) => n + 1)} disabled={busy || creatingSession}/>
+               <button className={`send-button ${busy ? 'stop-button' : ''}`} type={busy ? 'button' : 'submit'} onClick={busy ? () => activeController.current?.abort() : undefined} disabled={!busy && (!draft.trim() || historyLoading || creatingSession || !workspaceReady)} aria-label={busy ? '停止运行' : '发送'}>{busy ? '■' : '↑'}</button>
+             </div>
+@@ -734,7 +734,7 @@ function ScopedApp({ agentId, sessionId, setSessionId, drafts, setDrafts, compos
+         <Route path="/agents" element={<AgentListPage agents={agents} onConfigure={(id) => navigate(`/agents/${id}/config`)} onCreate={() => navigate('/agents/new')} onDelete={deleteAgent}/>}/>
+         <Route path="/agents/new" element={<AgentConfigPage onSaved={saveAgentToList}/>}/>
+         <Route path="/agents/:agentId/config" element={<AgentConfigPage onSaved={saveAgentToList}/>}/>
+-        <Route path="/plugins" element={<PluginLibraryPage agents={agents} onConfigure={(id) => navigate(`/agents/${id}/config`)} onCreate={() => navigate('/agents/new')} onDelete={deleteAgent}/>}/>
++        <Route path="/plugins" element={<PluginLibraryPage agents={agents} onConfigure={(id) => navigate(`/agents/${id}/config`)} onCreate={() => navigate('/agents/new')} onDelete={deleteAgent} onCatalogDeleted={() => loadAgents()}/>}/>
+         <Route path="/knowledge-bases" element={<KnowledgeBasePage/>}/>
+         <Route path="/databases" element={<DatabasePage/>}/>
+         <Route path="/scheduled-tasks" element={<ScheduledTasksPage/>}/>
+diff --git a/frontend/src/pages/AgentConfigPage.tsx b/frontend/src/pages/AgentConfigPage.tsx
+index 64f1e22..decd1a6 100644
+--- a/frontend/src/pages/AgentConfigPage.tsx
++++ b/frontend/src/pages/AgentConfigPage.tsx
+@@ -2,13 +2,14 @@ import { FormEvent, useEffect, useRef, useState } from 'react';
+ import { Link, useNavigate, useParams } from 'react-router-dom';
+ import { api } from '../api';
+ import { AgentDebugChat } from './AgentDebugChat';
++import { DifyToolChoices } from '../../../backend/app/dify_plugins/ui/DifyPlugins';
+ 
+ type Agent = {
+   id: string;
+   name: string;
+-  model_config_id?: string;
+-  model_config_name?: string;
+-  model: string;
++  model_config_id?: string | null;
++  model_config_name?: string | null;
++  model: string | null;
+   mode: string;
+   system_prompt?: string;
+   context_window?: number;
+@@ -170,7 +171,7 @@ export function AgentConfigPage({ onSaved }: AgentConfigPageProps) {
+     let cancelled = false;
+     if (!editingAgentId || loading || !hydrated.current) return;
+     const payload = {
+-      name: agentName, model_config_id: modelConfigId, mode, system_prompt: systemPrompt,
++      name: agentName, ...(modelConfigId ? { model_config_id: modelConfigId } : {}), mode, system_prompt: systemPrompt,
+       context_window: contextWindow, selected_skills: selectedSkills,
+       selected_mcp_tools: selectedMcpTools, selected_local_tools: selectedLocalTools,
+       selected_knowledge_bases: selectedKnowledgeBases,
+@@ -265,7 +266,7 @@ export function AgentConfigPage({ onSaved }: AgentConfigPageProps) {
+   const saveNow = async (): Promise<boolean> => {
+     if (!editingAgentId) return true;
+     const payload = {
+-      name: agentName, model_config_id: modelConfigId, mode, system_prompt: systemPrompt,
++      name: agentName, ...(modelConfigId ? { model_config_id: modelConfigId } : {}), mode, system_prompt: systemPrompt,
+       context_window: contextWindow, selected_skills: selectedSkills,
+       selected_mcp_tools: selectedMcpTools, selected_local_tools: selectedLocalTools,
+       selected_knowledge_bases: selectedKnowledgeBases,
+@@ -325,7 +326,7 @@ export function AgentConfigPage({ onSaved }: AgentConfigPageProps) {
+           </> : <>
+             {isNew && <div className="setup-connection-summary"><span>模型：{modelConfigs.find((item) => item.id === modelConfigId)?.name ?? '未选择'}</span><button type="button" onClick={() => setSetupStep(1)}>更换模型</button></div>}
+             <label>智能体名称<input value={agentName} onChange={(event) => setAgentName(event.target.value)} required/></label>
+-            {editingAgentId && <label>使用模型<select value={modelConfigId} onChange={(event) => setModelConfigId(event.target.value)} required><option value="">请选择模型</option>{modelConfigs.map((item) => <option key={item.id} value={item.id}>{item.name}{!item.credential_configured ? '（缺少凭据）' : ''}</option>)}</select><small className="plugin-helper">共享模型的地址、型号或密钥变更会应用到所有关联智能体。</small><button className="inline-link-button" type="button" onClick={() => navigate('/plugins?tab=Model')}>管理模型</button></label>}
++            {editingAgentId && <label>使用模型<select value={modelConfigId} onChange={(event) => setModelConfigId(event.target.value)} required><option value="">请选择模型</option>{modelConfigs.map((item) => <option key={item.id} value={item.id}>{item.name}{!item.credential_configured ? '（缺少凭据）' : ''}</option>)}</select><small className="plugin-helper">{modelConfigId ? '共享模型的地址、型号或密钥变更会应用到所有关联智能体。' : '尚未配置模型。请选择一个已测试的模型以恢复默认对话。'}</small><button className="inline-link-button" type="button" onClick={() => navigate('/plugins?tab=Model')}>管理模型</button></label>}
+             <label>运行方式<select value={mode} onChange={(event) => setMode(event.target.value as 'react' | 'plan_execute')}><option value="react">灵感对话（默认）</option><option value="plan_execute">计划并执行</option></select></label>
+             <label>上下文窗口（Token）<input type="number" min={1024} max={2000000} step={1024} value={contextWindow} onChange={(event) => setContextWindow(Number(event.target.value))}/></label>
+             <label>最大模型轮次（单次请求）<input type="number" min={-1} max={10000} step={1} value={maxRounds} onChange={(event) => setMaxRounds(Number(event.target.value))}/><small>-1 表示不限，持续运行直到手动停止；默认 500。</small></label>
+@@ -338,11 +339,12 @@ export function AgentConfigPage({ onSaved }: AgentConfigPageProps) {
+             <div className="skill-choice-list"><small>为此智能体启用已加载的 Skills。</small>{skillChoices.map((skill) => <label key={skill.name} className="skill-choice"><input type="checkbox" checked={selectedSkills.includes(skill.name)} onChange={(event) => setSelectedSkills((items) => event.target.checked ? [...items, skill.name] : items.filter((name) => name !== skill.name))}/><span><strong>{skill.name}</strong><small>{skill.description}</small></span></label>)}{!skillChoices.length && <small>暂无已加载 Skill。请先在插件库导入 ZIP。</small>}</div>
+             <div className="skill-choice-list"><small>启用后，MCP 工具可由模型直接调用，不逐次审批。</small>{mcpChoices.map((tool) => <label key={tool.id} className="skill-choice"><input type="checkbox" checked={selectedMcpTools.includes(tool.id)} onChange={(event) => setSelectedMcpTools((items) => event.target.checked ? [...items, tool.id] : items.filter((id) => id !== tool.id))}/><span><strong>{tool.name}</strong><small>{tool.description} · {tool.risk === 'read_only' ? '只读' : '可能修改数据'}</small></span></label>)}{!mcpChoices.length && <small>暂无已连接 MCP 工具。请在插件库配置并连接。</small>}</div>
+             <div className="skill-choice-list"><small>为此智能体启用本地 Python Tools。</small>{localToolChoices.map((tool) => <label key={tool.id} className="skill-choice"><input type="checkbox" checked={selectedLocalTools.includes(tool.id)} onChange={(event) => setSelectedLocalTools((items) => event.target.checked ? [...items, tool.id] : items.filter((id) => id !== tool.id))}/><span><strong>{tool.name}</strong><small>{tool.description} · {tool.risk === 'read_only' ? '只读' : '需批准'}</small></span></label>)}{!localToolChoices.length && <small>暂无已加载 Tool。请先在插件库导入或编写。</small>}</div>
++            <DifyToolChoices selected={selectedLocalTools} onChange={setSelectedLocalTools}/>
+             <div className="skill-choice-list"><small>为此智能体授权知识库；授权后会自动检索相关内容。</small>{knowledgeBaseChoices.map((knowledgeBase) => <label key={knowledgeBase.id} className="skill-choice"><input type="checkbox" checked={selectedKnowledgeBases.includes(knowledgeBase.id)} onChange={(event) => setSelectedKnowledgeBases((items) => event.target.checked ? [...items, knowledgeBase.id] : items.filter((id) => id !== knowledgeBase.id))}/><span><strong>{knowledgeBase.name}</strong><small>{knowledgeBase.document_count} 个文档 · {knowledgeBase.status === 'has_errors' ? '包含解析失败文档' : '可用'}</small></span></label>)}{!knowledgeBaseChoices.length && <small>暂无知识库。请先在知识库页面导入资料。</small>}</div>
+             <div className="skill-choice-list"><small>为此智能体授权数据库连接；只读连接禁止写入，变更连接仍需逐次审批。</small>{databaseChoices.map((database) => <label key={database.id} className="skill-choice"><input type="checkbox" checked={selectedDatabaseConnections.includes(database.id)} onChange={(event) => setSelectedDatabaseConnections((items) => event.target.checked ? [...items, database.id] : items.filter((id) => id !== database.id))}/><span><strong>{database.name}</strong><small>{database.db_type.toUpperCase()} · {database.readonly ? '只读' : '写操作逐次审批'} · {database.last_tested_at ? '已测试' : '未测试'}{database.db_type === 'mysql' && !database.password_configured ? ' · 缺少密码' : ''}</small></span></label>)}{!databaseChoices.length && <small>暂无数据库连接。请添加并测试连接。</small>}<button type="button" className="inline-link-button" onClick={() => navigate('/databases')}>管理数据库连接</button></div>
+ 
+             {editingAgentId && promptVersions.length > 0 && <details className="prompt-history"><summary>历史版本（{promptVersions.length}）</summary>{promptVersions.map((version) => <div className="prompt-version" key={version.id}><span>{version.content || '（空提示词）'}<small>{new Date(version.created_at).toLocaleString()}</small></span><button type="button" onClick={() => restorePrompt(version.id)}>恢复</button></div>)}</details>}
+-            {editingAgentId && <div className="connection-row"><button type="button" onClick={testAgentConnection}>测试关联模型</button><small>{connectionStatus}</small></div>}
++            {editingAgentId && <div className="connection-row"><button type="button" disabled={!modelConfigId} onClick={testAgentConnection}>测试关联模型</button><small>{connectionStatus}</small></div>}
+             <div className="wizard-actions">{editingAgentId && <span className={`save-indicator ${saveStatus}`}>{saveStatus === 'saving' ? '保存中…' : saveStatus === 'saved' ? '已自动保存' : saveStatus === 'error' ? '保存失败' : '自动保存已开启'}</span>}{saveStatus === 'error' && <button type="button" className="secondary-button" onClick={() => setSaveRevision((revision) => revision + 1)}>重试保存</button>}{isNew && <button type="button" className="secondary-button" onClick={() => setSetupStep(1)}>上一步</button>}{isNew && <button className="primary-button" type="button" disabled={!modelConfigId} onClick={() => void createAgent()}>创建智能体 <span>→</span></button>}</div>
+           </>}
+         </form>
+diff --git a/frontend/src/pages/AgentListPage.tsx b/frontend/src/pages/AgentListPage.tsx
+index c360c5c..13d028b 100644
+--- a/frontend/src/pages/AgentListPage.tsx
++++ b/frontend/src/pages/AgentListPage.tsx
+@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
+ export type AgentListItem = {
+   id: string;
+   name: string;
+-  model: string;
++  model: string | null;
+   mode: string;
+ };
+ 
+diff --git a/frontend/src/pages/PluginLibraryPage.tsx b/frontend/src/pages/PluginLibraryPage.tsx
+index 848986d..a5d5d57 100644
+--- a/frontend/src/pages/PluginLibraryPage.tsx
++++ b/frontend/src/pages/PluginLibraryPage.tsx
+@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useRef, useState } from 'react';
+ import { useSearchParams } from 'react-router-dom';
+ import { api, ApiError } from '../api';
+ import { AgentListPage, AgentListItem } from './AgentListPage';
++import { DifyPlugins } from '../../../backend/app/dify_plugins/ui/DifyPlugins';
+ 
+ type Tab = 'Model' | 'Agent' | 'Skill' | 'MCP' | 'Tool' | 'Docker 沙箱' | '第三方插件';
+ type ThirdPartyTab = 'Dify' | 'DSH';
+@@ -40,6 +41,7 @@ type PluginLibraryPageProps = {
+   onConfigure: (agentId: string) => void;
+   onCreate: () => void;
+   onDelete: (agent: AgentListItem) => void;
++  onCatalogDeleted: () => Promise<void>;
+ };
+ 
+ export async function testLocalDocker(update: (status: { testing: boolean; message: string; error: string }) => void) {
+@@ -52,7 +54,7 @@ export async function testLocalDocker(update: (status: { testing: boolean; messa
+   }
+ }
+ 
+-export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete }: PluginLibraryPageProps) {
++export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete, onCatalogDeleted }: PluginLibraryPageProps) {
+   const [params, setParams] = useSearchParams();
+   const activeTab = tabs.includes(params.get('tab') as Tab) ? params.get('tab') as Tab : 'Model';
+   const [thirdPartyTab, setThirdPartyTab] = useState<ThirdPartyTab>('Dify');
+@@ -184,9 +186,13 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete }: P
+     finally { setModelTestingId(''); }
+   };
+   const deleteModel = async (item: ModelConfig) => {
+-    if (!window.confirm(`删除 Model「${item.name}」？正在被 Agent 使用的 Model 不能删除。`)) return;
+-    try { await api(`/models/${item.id}`, { method: 'DELETE' }); setMessage(`Model「${item.name}」已删除`); await load(); }
+-    catch (reason) { setError((reason as Error).message); }
++    if (!window.confirm(`删除 Model「${item.name}」？关联 Agent 的模型将被清空，不会自动更换。Agent 和历史对话会保留。`)) return;
++    setError(''); setMessage('');
++    try {
++      await api(`/models/${item.id}`, { method: 'DELETE' });
++      setMessage(`Model「${item.name}」已删除；关联 Agent 需重新选择模型。`);
++      await Promise.all([load(), onCatalogDeleted()]);
++    } catch (reason) { setError((reason as Error).message); }
+   };
+ 
+   const importSkill = async (event: React.ChangeEvent<HTMLInputElement>) => {
+@@ -269,7 +275,15 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete }: P
+       await load();
+     } catch (reason) { setError((reason as Error).message); }
+   };
+-  const deleteSkill = async (name: string) => { try { await api(`/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }); await load(); } catch (reason) { setError((reason as Error).message); } };
++  const deleteSkill = async (name: string) => {
++    if (!window.confirm(`删除 Skill「${name}」？它将从所有关联 Agent 的已选 Skill 中移除。Agent 和历史对话会保留。`)) return;
++    setError(''); setMessage('');
++    try {
++      await api(`/skills/${encodeURIComponent(name)}`, { method: 'DELETE' });
++      setMessage(`Skill「${name}」已删除，并已解除 Agent 关联。`);
++      await Promise.all([load(), onCatalogDeleted()]);
++    } catch (reason) { setError((reason as Error).message); }
++  };
+   const deleteTool = async (id: string) => { try { await api(`/tools/${id}`, { method: 'DELETE' }); await load(); } catch (reason) { setError((reason as Error).message); } };
+   const deleteServer = async (id: string) => { try { await api(`/mcp/servers/${id}`, { method: 'DELETE' }); await load(); } catch (reason) { setError((reason as Error).message); } };
+ 
+@@ -368,7 +382,7 @@ export function PluginLibraryPage({ agents, onConfigure, onCreate, onDelete }: P
+     {activeTab === '第三方插件' && <div className="plugin-list third-party-plugin-panel">
+       <div className="plugin-list-head"><h2>第三方插件</h2><span className="plugin-helper">第三方平台集成预留入口</span></div>
+       <nav className="plugin-tabs" aria-label="第三方插件类型">{(['Dify', 'DSH'] as ThirdPartyTab[]).map((tab) => <button key={tab} className={thirdPartyTab === tab ? 'active' : ''} onClick={() => setThirdPartyTab(tab)}>{tab}</button>)}</nav>
+-      <div className="third-party-placeholder"><strong>{thirdPartyTab}</strong><p>暂未实现，后续版本开放。</p></div>
++      {thirdPartyTab === 'Dify' ? <DifyPlugins/> : <div className="third-party-placeholder"><strong>DSH</strong><p>暂未实现，后续版本开放。</p></div>}
+     </div>}
+   </section>;
+ }
+diff --git a/frontend/tsconfig.json b/frontend/tsconfig.json
+index e935337..7818bf9 100644
+--- a/frontend/tsconfig.json
++++ b/frontend/tsconfig.json
+@@ -14,7 +14,13 @@
+     "resolveJsonModule": true,
+     "isolatedModules": true,
+     "noEmit": true,
+-    "jsx": "react-jsx"
++    "jsx": "react-jsx",
++    "baseUrl": ".",
++    "paths": {
++      "react": ["node_modules/@types/react/index.d.ts"],
++      "react/jsx-runtime": ["node_modules/@types/react/jsx-runtime.d.ts"],
++      "react-dom": ["node_modules/@types/react-dom/index.d.ts"]
++    }
+   },
+   "include": ["src"]
+ }
+diff --git a/frontend/vite.config.ts b/frontend/vite.config.ts
+index 56c217d..c6a9a3e 100644
+--- a/frontend/vite.config.ts
++++ b/frontend/vite.config.ts
+@@ -1,11 +1,17 @@
+ import { defineConfig } from 'vite';
+ import react from '@vitejs/plugin-react';
++import { fileURLToPath } from 'node:url';
++
++const reactRuntime = fileURLToPath(new URL('./node_modules/react/index.js', import.meta.url));
++const reactJsxRuntime = fileURLToPath(new URL('./node_modules/react/jsx-runtime.js', import.meta.url));
+ 
+ export default defineConfig({
++  resolve: { alias: [{ find: /^react\/jsx-runtime$/, replacement: reactJsxRuntime }, { find: /^react$/, replacement: reactRuntime }] },
+   plugins: [react()],
+   server: {
+     host: '127.0.0.1',
+     port: 5173,
++    fs: { allow: ['..', '../backend/app/dify_plugins/ui'] },
+     proxy: { '/api': { target: 'http://127.0.0.1:8765', changeOrigin: false } },
+   },
+   build: { outDir: 'dist', emptyOutDir: true },
+diff --git a/pyproject.toml b/pyproject.toml
+index c0d8d6d..8eee57f 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -21,13 +21,18 @@ dependencies = [
+   "sqlglot>=28,<29",
+   "croniter>=6,<7",
+   "tzdata>=2025.1",
++  "PyYAML>=6,<7",
++  "packaging>=23",
+ ]
+ 
+ [project.optional-dependencies]
+ dev = ["pytest>=8,<9"]
+ 
+ [tool.pytest.ini_options]
+-testpaths = ["tests"]
++testpaths = ["tests", "backend/app/dify_plugins/tests"]
+ 
+ [tool.setuptools.packages.find]
+ include = ["backend*"]
++
++[tool.setuptools.package-data]
++"backend.app.dify_plugins" = ["runner/Dockerfile", "runner/worker.py"]
+diff --git a/tests/test_database_schema.py b/tests/test_database_schema.py
+index 74858f0..bdce73a 100644
+--- a/tests/test_database_schema.py
++++ b/tests/test_database_schema.py
+@@ -19,7 +19,7 @@ def test_schema_18_creates_database_connections_and_agent_authorization(tmp_path
+     assert "selected_agents_json" in agent_columns
+     assert "sandbox_code_enabled" in agent_columns
+     assert "app_settings" in tables
+-    assert versions[-1] == 26
++    assert 18 in versions
+ 
+ 
+ def test_schema_18_repairs_missing_authorization_column(tmp_path):
+diff --git a/tests/test_db.py b/tests/test_db.py
+index 78168c8..be3afa6 100644
+--- a/tests/test_db.py
++++ b/tests/test_db.py
+@@ -30,4 +30,4 @@ def test_initialize_database_is_safe_to_repeat(tmp_path):
+             "SELECT version FROM schema_migrations ORDER BY version"
+         ).fetchall()
+ 
+-    assert migrations == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,), (14,), (15,), (16,), (17,), (18,), (19,), (20,), (21,), (22,), (23,), (24,), (25,), (26,)]
++    assert migrations == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,), (11,), (12,), (14,), (15,), (16,), (17,), (18,), (19,), (20,), (21,), (22,), (23,), (24,), (25,), (26,), (27,)]
+diff --git a/tests/test_knowledge_base_schema.py b/tests/test_knowledge_base_schema.py
+index ec0e970..f08b43f 100644
+--- a/tests/test_knowledge_base_schema.py
++++ b/tests/test_knowledge_base_schema.py
+@@ -31,7 +31,7 @@ def test_schema_17_creates_knowledge_tables_and_agent_selection(tmp_path):
+ 
+     assert {"knowledge_bases", "knowledge_documents"} <= tables
+     assert "selected_knowledge_bases_json" in agent_columns
+-    assert migration_versions[-1] == 26
++    assert 17 in migration_versions
+     assert any(
+         row[2] == "knowledge_bases" and row[6].upper() == "CASCADE"
+         for row in document_foreign_keys
+diff --git a/tests/test_model_configs.py b/tests/test_model_configs.py
+index e425a24..06267c3 100644
+--- a/tests/test_model_configs.py
++++ b/tests/test_model_configs.py
+@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
+ 
+ from backend.app.db import database_connection
+ from backend.app.main import create_app
++from model_test_utils import create_test_model
+ 
+ 
+ class MemorySecrets:
+@@ -79,23 +80,36 @@ def test_model_update_test_connection_and_credential_rotation(tmp_path):
+     assert secrets.get(f"model:{created['id']}:api_key") == "new-key"
+ 
+ 
+-def test_model_delete_is_blocked_when_agent_references_it(tmp_path):
+-    app = create_app(tmp_path / "model-ref.sqlite3", data_dir=tmp_path / "data", secret_store=MemorySecrets(), http_transport=successful_transport())
++def test_model_delete_unbinds_agents_keeps_history_and_allows_rebinding(tmp_path):
++    secrets = MemorySecrets()
++    app = create_app(tmp_path / "model-ref.sqlite3", data_dir=tmp_path / "data", secret_store=secrets)
+     with TestClient(app) as client:
+-        model = client.post("/api/models", json={
+-            "name": "Primary", "base_url": "https://example.test/v1", "model": "model-a", "api_key": "key",
+-        }).json()
++        model = create_test_model(client)
++        other = create_test_model(client)
++        first, second, unrelated = [client.post("/api/agents", json={
++            "name": name, "model_config_id": model_id,
++        }).json()["id"] for name, model_id in [("First", model), ("Second", model), ("Unrelated", other)]]
++        session = client.post("/api/sessions", json={"agent_id": first}).json()["id"]
+         with database_connection(app.state.database_path) as connection:
+-            connection.execute("UPDATE model_configs SET last_tested_at=CURRENT_TIMESTAMP WHERE id=?", (model["id"],))
+-        agent = client.post("/api/agents", json={
+-            "name": "Uses model", "model_config_id": model["id"],
+-        }).json()
+-        deleted = client.delete(f"/api/models/{model['id']}")
+-        remaining = client.get("/api/models").json()
+-
+-    assert deleted.status_code == 409
+-    assert "Uses model" in deleted.json()["detail"]
+-    assert len(remaining) == 1
++            connection.execute("INSERT INTO messages(id,session_id,role,content) VALUES('before',?,'user','Prior message')", (session,))
++        deleted = client.delete(f"/api/models/{model}")
++        assert deleted.status_code == 204, deleted.text
++        assert secrets.get(f"model:{model}:api_key") is None
++        agents = {agent["id"]: agent["model_config_id"] for agent in client.get("/api/agents").json()}
++        assert agents == {first: None, second: None, unrelated: other}
++        assert [message["content"] for message in client.get(f"/api/sessions/{session}/messages").json()] == ["Prior message"]
++        blocked = client.post(f"/api/sessions/{session}/messages", json={"content": "Continue"})
++        assert blocked.status_code == 409
++        assert "配置有效的 Model" in blocked.json()["detail"]
++        renamed = client.patch(f"/api/agents/{second}", json={"name": "Renamed without model"})
++        assert renamed.status_code == 200 and renamed.json()["model_config_id"] is None
++        rebound = client.patch(f"/api/agents/{first}", json={"model_config_id": other})
++        assert rebound.status_code == 200 and rebound.json()["model_config_id"] == other
++
++    with TestClient(app) as restarted:
++        agent = restarted.get(f"/api/agents/{second}").json()
++        assert agent["model_config_id"] is None and agent["model"] is None and agent["model_config_name"] is None
++        assert [item["id"] for item in restarted.get("/api/models").json()] == [other]
+ 
+ 
+ def test_model_delete_clears_unreferenced_credential(tmp_path):
+diff --git a/tests/test_model_data_transfer.py b/tests/test_model_data_transfer.py
+index 1928de0..e6f90a0 100644
+--- a/tests/test_model_data_transfer.py
++++ b/tests/test_model_data_transfer.py
+@@ -75,6 +75,25 @@ def test_v1_backup_with_inline_agent_model_creates_model_profile(tmp_path):
+     assert "credential" in " ".join(imported.json()["warnings"]).lower() or "凭据" in " ".join(imported.json()["warnings"])
+ 
+ 
++def test_v2_backup_round_trips_agent_without_model(tmp_path):
++    database = tmp_path / "no-model.sqlite3"
++    app = create_app(database, data_dir=tmp_path / "data", secret_store=MemorySecrets())
++    payload = {
++        "format_version": 2, "models": [],
++        "agents": [{"id": "former-agent", "name": "Unconfigured", "model_config_id": None}],
++        "sessions": [], "messages": [],
++    }
++    with TestClient(app) as client:
++        response = client.post("/api/data/import", json=payload)
++        assert response.status_code == 200, response.text
++        exported = client.get("/api/data/export").json()
++        assert exported["agents"][0]["model_config_id"] is None
++        assert exported["models"] == []
++    with TestClient(app) as restarted:
++        assert restarted.get("/api/agents").json()[0]["model_config_id"] is None
++        assert restarted.get("/api/models").json() == []
++
++
+ def test_v2_backup_rejects_agent_reference_to_missing_model(tmp_path):
+     with TestClient(create_app(tmp_path / "invalid-import.sqlite3", data_dir=tmp_path / "data")) as client:
+         response = client.post("/api/data/import", json={
+diff --git a/tests/test_model_schema_repair.py b/tests/test_model_schema_repair.py
+index 46f5a59..4ddc4ab 100644
+--- a/tests/test_model_schema_repair.py
++++ b/tests/test_model_schema_repair.py
+@@ -18,6 +18,6 @@ def test_schema_16_repairs_partially_applied_schema_15(tmp_path):
+         agent_columns = {row[1] for row in connection.execute("PRAGMA table_info(agents)")}
+         model_table = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_configs'").fetchone()
+ 
+-    assert versions[-1] == 26
++    assert 16 in versions
+     assert "model_config_id" in agent_columns
+     assert model_table is not None
+diff --git a/tests/test_scheduler_schema.py b/tests/test_scheduler_schema.py
+index 8454f51..b6b64bd 100644
+--- a/tests/test_scheduler_schema.py
++++ b/tests/test_scheduler_schema.py
+@@ -16,5 +16,5 @@ def test_schema_19_creates_task_and_run_tables_with_cascade(tmp_path):
+     assert {"scheduled_tasks", "scheduled_task_runs"} <= tables
+     assert {"script", "cron_expression", "timezone", "enabled", "confirmed_hash", "next_run_at"} <= task_columns
+     assert {"status", "stdout", "stderr", "trigger", "exit_code"} <= run_columns
+-    assert versions[-1] == 26
++    assert 19 in versions
+     assert any(row[2] == "scheduled_tasks" and row[6].upper() == "CASCADE" for row in foreign_keys)
+diff --git a/tests/test_skill_import.py b/tests/test_skill_import.py
+index 997dff5..0ee7539 100644
+--- a/tests/test_skill_import.py
++++ b/tests/test_skill_import.py
+@@ -96,15 +96,40 @@ def test_import_rejects_corrupt_zip(tmp_path):
+     assert response.status_code == 400
+ 
+ 
+-def test_cannot_delete_skill_selected_by_an_agent(tmp_path):
++def test_delete_skill_removes_only_its_agent_selections(tmp_path):
+     archive = make_zip({"summarize/SKILL.md": VALID_SKILL})
+     with skill_client(tmp_path) as (client, _data_dir):
+-        client.post("/api/skills/import", files={"file": ("skill.zip", archive, "application/zip")})
+-        create_test_agent(client, {"name": "Uses Skill", "selected_skills": ["summarize"]})
++        files = {"file": ("skill.zip", archive, "application/zip")}
++        assert client.post("/api/skills/import", files=files).status_code == 201
++        agents = [create_test_agent(client, {"name": name, "selected_skills": selected}).json()
++                  for name, selected in [("First", ["other", "summarize", "tail"]),
++                                         ("Second", ["summarize"]), ("Unrelated", ["other"])]]
+         response = client.delete("/api/skills/summarize")
+-        listed = client.get("/api/skills").json()
+-    assert response.status_code == 409
+-    assert [skill["name"] for skill in listed] == ["summarize"]
++        assert response.status_code == 204, response.text
++        assert client.get("/api/skills").json() == []
++        assert client.post("/api/skills/import", files=files).status_code == 201
++        restored = {agent["id"]: agent["selected_skills"] for agent in client.get("/api/agents").json()}
++        assert restored == {agents[0]["id"]: ["other", "tail"], agents[1]["id"]: [], agents[2]["id"]: ["other"]}
++
++
++def test_deleting_missing_skill_does_not_change_agent_selections(tmp_path):
++    with skill_client(tmp_path) as (client, _):
++        agent = create_test_agent(client, {"name": "Agent", "selected_skills": ["summarize"]}).json()
++        assert client.delete("/api/skills/summarize").status_code == 404
++        assert client.get(f"/api/agents/{agent['id']}").json()["selected_skills"] == ["summarize"]
++
++
++def test_skill_removal_failure_keeps_agent_selections(tmp_path, monkeypatch):
++    def fail_delete(_name):
++        raise PermissionError("cannot remove directory")
++
++    with skill_client(tmp_path) as (client, _):
++        files = {"file": ("skill.zip", make_zip({"summarize/SKILL.md": VALID_SKILL}))}
++        assert client.post("/api/skills/import", files=files).status_code == 201
++        agent = create_test_agent(client, {"name": "Agent", "selected_skills": ["summarize"]}).json()
++        monkeypatch.setattr(client.app.state.plugin_store, "delete_skill", fail_delete)
++        assert client.delete("/api/skills/summarize").status_code == 500
++        assert client.get(f"/api/agents/{agent['id']}").json()["selected_skills"] == ["summarize"]
+ 
+ 
+ def test_import_rejects_expanded_archive_over_ten_megabytes(tmp_path):

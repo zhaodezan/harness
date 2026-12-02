@@ -8,7 +8,8 @@ type Kind = typeof kinds[number];
 type Option = { id: string; name: string; group?: string; description?: string };
 export type CapabilitySelection = Record<Kind, Option[]>;
 export type ChatOptions = { options: CapabilitySelection; defaults: Record<Kind, string[]>; knowledge_bases?: KnowledgeChoice[] };
-export type ModelOption = { id: string; name: string; model: string; credential_configured: boolean; last_tested_at: string | null };
+export type ModelOption = { id: string; name: string; model: string; credential_configured: boolean; last_tested_at: string | null; is_workspace_default: boolean };
+export const isReadyChatModel = (model: ModelOption) => model.credential_configured && !!model.last_tested_at;
 export type ApprovalMode = 'allow_all' | 'user_approval';
 export const DEFAULT_APPROVAL_MODE: ApprovalMode = 'allow_all';
 export type ChatPreference = {
@@ -140,7 +141,7 @@ export function ChatModelPicker({ models, model, defaultName, onChange, loading,
     onChange: (model?: ChatPreference['model']) => void }) {
   const picker = usePicker(refresh);
   const label = models.find((item) => item.id === model?.id)?.name || model?.name || defaultName || '选择模型';
-  const readyModels = models.filter((item) => item.credential_configured && item.last_tested_at);
+  const readyModels = models.filter(isReadyChatModel);
   return <div className="chat-picker chat-model-picker" ref={picker.root}
     onKeyDown={(event) => { if (event.key === 'Escape' && picker.open) picker.close(); }}>
     <button type="button" className="chat-model-button" ref={picker.trigger} disabled={disabled} title={label}

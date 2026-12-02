@@ -2,7 +2,9 @@ export const KNOWLEDGE_MODES = [
   ['lexical', '仅全文检索'], ['semantic', '仅语义检索'], ['hybrid', '混合检索'],
 ] as const;
 export type KnowledgeMode = typeof KNOWLEDGE_MODES[number][0];
-export type KnowledgeChoice = { id: string; name: string };
+export type KnowledgeChoice = { id: string; name: string; search_modes?: KnowledgeMode[]; vector_mode?: 'off' | 'local' | 'remote'; remote_embedding?: boolean | { authorized: boolean } | null };
+export const availableKnowledgeMode = (choice: KnowledgeChoice | undefined, mode: KnowledgeMode): KnowledgeMode =>
+  choice?.search_modes?.includes(mode) === false ? 'lexical' : mode;
 export type KnowledgeSelection = { id: string; mode: KnowledgeMode };
 export type SourceLocator = { page?: number; page_end?: number; line?: number; line_end?: number; heading?: string; paragraph?: number; paragraph_end?: number; table?: number; row?: number; row_end?: number; json_path?: string; json_path_end?: string };
 export type KnowledgeSource = { base_id: string; document_id: string; document_revision: number; filename: string; locator: SourceLocator; original_available: boolean };

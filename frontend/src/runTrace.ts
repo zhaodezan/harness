@@ -1,9 +1,20 @@
+import type { KnowledgeMode, SourceLocator } from './knowledgeSearch';
+
 export type TracePreview = { text: string; truncated: boolean };
+export type KnowledgeTraceOutput = {
+  status: string;
+  reason?: string | null;
+  reference_only?: boolean;
+  requested_mode?: KnowledgeMode;
+  effective_mode?: KnowledgeMode | null;
+  excerpts?: { cite: string; file: string; locator: SourceLocator; passages: string[] }[];
+};
 export type ToolTraceDetails = {
   tool_name: string;
   input: TracePreview;
   output?: TracePreview;
   error?: TracePreview;
+  knowledge_output?: KnowledgeTraceOutput;
 };
 export type RunTrace = {
   event_type: string; status: string; summary: string;

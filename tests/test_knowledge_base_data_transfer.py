@@ -9,6 +9,7 @@ def test_backup_exports_knowledge_text_without_filesystem_paths_and_restores_ids
     database = tmp_path / "transfer.sqlite3"
     with TestClient(create_app(database, data_dir=tmp_path / "data")) as client:
         kb = client.post("/api/knowledge-bases", json={"name": "Research"}).json()
+        assert client.patch('/api/knowledge-bases/' + kb['id'] + '/settings', json={'confirm': True}).status_code == 200
         document = client.post(
             f"/api/knowledge-bases/{kb['id']}/documents",
             files=[("files", ("facts.md", b"A confidential searchable fact", "text/markdown"))],
@@ -19,7 +20,7 @@ def test_backup_exports_knowledge_text_without_filesystem_paths_and_restores_ids
         assert exported["knowledge_bases"][0]["id"] == kb["id"]
         assert "stored_path" not in exported["knowledge_documents"][0]
         assert exported["knowledge_documents"][0]["extracted_text"] == "A confidential searchable fact"
-        assert exported["format_version"] == 2
+        assert exported["format_version"] == 3
 
         imported = client.post("/api/data/import", json={
             **exported,
@@ -47,6 +48,7 @@ def test_backup_maps_agent_knowledge_authorization_and_legacy_backup_defaults_em
     database = tmp_path / "legacy-transfer.sqlite3"
     with TestClient(create_app(database, data_dir=tmp_path / "data")) as client:
         kb = client.post("/api/knowledge-bases", json={"name": "Docs"}).json()
+        assert client.patch('/api/knowledge-bases/' + kb['id'] + '/settings', json={'confirm': True}).status_code == 200
         exported = client.get("/api/data/export").json()
         exported["agents"] = [{
             "id": "old-agent", "name": "Assistant", "model_config_id": "old-model",

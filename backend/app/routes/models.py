@@ -8,6 +8,13 @@ from backend.app.provider.openai_compatible import ProviderError, complete_chat
 
 router = APIRouter(prefix="/api/models", tags=["models"])
 
+_WORKSPACE_DEFAULT_KEY = 'workspace_default_model'
+_MODEL_SELECT = """
+    SELECT id,name,base_url,model,last_tested_at,created_at,updated_at,
+        EXISTS(SELECT 1 FROM app_settings WHERE key=? AND value_json=json_quote(model_configs.id)) AS is_workspace_default
+    FROM model_configs
+"""
+
 
 def _credential_save_error() -> HTTPException:
     return HTTPException(
@@ -53,23 +60,66 @@ def _model_response(row, request: Request) -> ModelConfigResponse:
     return ModelConfigResponse(**item)
 
 
+def _save_workspace_default(connection, model_id: str) -> None:
+    connection.execute(
+        "INSERT INTO app_settings(key,value_json) VALUES(?,json_quote(?)) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=CURRENT_TIMESTAMP",
+        (_WORKSPACE_DEFAULT_KEY, model_id),
+    )
+
+
+def _clear_workspace_default(connection, model_id: str) -> None:
+    connection.execute(
+        "DELETE FROM app_settings WHERE key=? AND value_json=json_quote(?)",
+        (_WORKSPACE_DEFAULT_KEY, model_id),
+    )
+
+
+def workspace_default_for_new_chat(connection, request: Request) -> dict[str, str] | None:
+    row = connection.execute(
+        "SELECT m.id,m.name FROM model_configs m JOIN app_settings s ON s.value_json=json_quote(m.id) "
+        "WHERE s.key=? AND m.last_tested_at IS NOT NULL", (_WORKSPACE_DEFAULT_KEY,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        credential_configured = bool(_read_key(request, f"model:{row['id']}:api_key"))
+    except HTTPException:
+        # A credential store outage shouldn't stop the user from creating a chat.
+        return None
+    return dict(row) if credential_configured else None
+
+
 def _get_row(model_id: str, request: Request):
     with database_connection(request.app.state.database_path) as connection:
-        row = connection.execute(
-            "SELECT id,name,base_url,model,last_tested_at,created_at,updated_at "
-            "FROM model_configs WHERE id = ?", (model_id,),
-        ).fetchone()
-    return row
+        return connection.execute(_MODEL_SELECT + " WHERE id=?", (_WORKSPACE_DEFAULT_KEY, model_id)).fetchone()
 
 
 @router.get("", response_model=list[ModelConfigResponse])
 def list_models(request: Request):
     with database_connection(request.app.state.database_path) as connection:
-        rows = connection.execute(
-            "SELECT id,name,base_url,model,last_tested_at,created_at,updated_at "
-            "FROM model_configs ORDER BY name COLLATE NOCASE,id"
-        ).fetchall()
+        rows = connection.execute(_MODEL_SELECT + " ORDER BY name COLLATE NOCASE,id", (_WORKSPACE_DEFAULT_KEY,)).fetchall()
     return [_model_response(row, request) for row in rows]
+
+
+@router.put("/{model_id}/workspace-default", status_code=status.HTTP_204_NO_CONTENT)
+def set_workspace_default(model_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT last_tested_at FROM model_configs WHERE id=?", (model_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Model 配置不存在")
+        if not row["last_tested_at"] or not _read_key(request, f"model:{model_id}:api_key"):
+            raise HTTPException(status_code=409, detail="请先配置 API 密钥并通过连接测试，再设为工作区默认模型。")
+        _save_workspace_default(connection, model_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete("/{model_id}/workspace-default", status_code=status.HTTP_204_NO_CONTENT)
+def clear_workspace_default(model_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as connection:
+        _clear_workspace_default(connection, model_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/migration-status")
@@ -102,14 +152,15 @@ async def create_model(payload: ModelConfigCreate, request: Request):
             "INSERT INTO model_configs(id,name,base_url,model,last_tested_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP)",
             (model_id, payload.name, payload.base_url, payload.model),
         )
-    try:
-        request.app.state.secret_store.set(f"model:{model_id}:api_key", payload.api_key)
-    except Exception:
-        with database_connection(request.app.state.database_path) as connection:
-            connection.execute("DELETE FROM model_configs WHERE id = ?", (model_id,))
-        raise _credential_save_error() from None
-    row = _get_row(model_id, request)
-    return _model_response(row, request)
+        if payload.is_workspace_default:
+            _save_workspace_default(connection, model_id)
+        try:
+            request.app.state.secret_store.set(f"model:{model_id}:api_key", payload.api_key)
+        except Exception:
+            # The model row and any default change roll back together.
+            raise _credential_save_error() from None
+        row = connection.execute(_MODEL_SELECT + " WHERE id=?", (_WORKSPACE_DEFAULT_KEY, model_id)).fetchone()
+    return ModelConfigResponse(**dict(row), credential_configured=True)
 
 
 @router.patch("/{model_id}", response_model=ModelConfigResponse)
@@ -226,6 +277,7 @@ def delete_model_credentials(model_id: str, request: Request):
         raise HTTPException(status_code=503, detail="无法清除系统凭据库中的 API 密钥") from None
     with database_connection(request.app.state.database_path) as connection:
         connection.execute("UPDATE model_configs SET last_tested_at=NULL WHERE id=?", (model_id,))
+        _clear_workspace_default(connection, model_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -260,6 +312,7 @@ def delete_model(model_id: str, request: Request):
         )
         if connection.execute("DELETE FROM model_configs WHERE id=?", (model_id,)).rowcount == 0:
             raise HTTPException(status_code=404, detail="Model 配置不存在")
+        _clear_workspace_default(connection, model_id)
     try:
         request.app.state.secret_store.delete(f"model:{model_id}:api_key")
     except Exception:

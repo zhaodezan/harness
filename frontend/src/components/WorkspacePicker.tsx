@@ -7,7 +7,7 @@ export type WorkspaceView = WorkspaceChoice & { name: string | null; path: strin
 type WorkspaceGroup = { id: string; name: string; path: string };
 type SandboxStatus = { configured: boolean };
 
-const DEFAULT_CHOICE: WorkspaceChoice = { group_id: null, execution_mode: 'local' };
+export const DEFAULT_WORKSPACE_CHOICE: WorkspaceChoice = { group_id: null, execution_mode: 'local' };
 const ignoreReady = () => {};
 const ignoreWorkspace = () => {};
 
@@ -56,6 +56,7 @@ export function createWorkspaceGeneration() {
 
 type Props = {
   sessionId: string;
+  draftChoice?: WorkspaceChoice;
   disabled: boolean;
   onChoice: (choice: WorkspaceChoice) => void;
   onError: (message: string) => void;
@@ -63,9 +64,10 @@ type Props = {
   onWorkspace?: (workspace: WorkspaceView | null) => void;
 };
 
-export function WorkspacePicker({ sessionId, disabled, onChoice, onError, onReady = ignoreReady, onWorkspace = ignoreWorkspace }: Props) {
+export function WorkspacePicker({ sessionId, draftChoice, disabled, onChoice, onError, onReady = ignoreReady, onWorkspace = ignoreWorkspace }: Props) {
   const [groups, setGroups] = useState<WorkspaceGroup[]>([]);
-  const [choice, setChoice] = useState<WorkspaceChoice>(DEFAULT_CHOICE);
+  const [localChoice, setChoice] = useState<WorkspaceChoice>(DEFAULT_WORKSPACE_CHOICE);
+  const choice = !sessionId && draftChoice ? draftChoice : localChoice;
   const [workspace, setWorkspace] = useState<WorkspaceView | null>(null);
   const [groupName, setGroupName] = useState('');
   const [folderPath, setFolderPath] = useState('');

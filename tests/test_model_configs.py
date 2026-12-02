@@ -46,6 +46,81 @@ def test_model_create_and_list_never_return_credentials(tmp_path):
     assert secrets.get(f"model:{model['id']}:api_key") == "never-return-this"
 
 
+def test_new_workspace_session_gets_persisted_default_but_agent_session_does_not(tmp_path):
+    secrets = MemorySecrets()
+    settings = dict(data_dir=tmp_path / 'data', secret_store=secrets, http_transport=successful_transport())
+    database_path = tmp_path / 'defaults.sqlite3'
+    with TestClient(create_app(database_path, **settings)) as client:
+        assert client.post('/api/sessions', json={}).json().get('initial_model') is None
+        created = client.post('/api/models', json={
+            'name': 'Workspace primary', 'base_url': 'https://example.test/v1',
+            'model': 'primary', 'api_key': 'test-key', 'is_workspace_default': True,
+        })
+        assert created.status_code == 201, created.text
+        assert created.json().get('is_workspace_default') is True
+        default_id = created.json()['id']
+        other_id = create_test_model(client)
+        agent = client.post('/api/agents', json={'name': 'Agent model', 'model_config_id': other_id}).json()
+
+    with TestClient(create_app(database_path, **settings)) as client:
+        listed = {item['id']: item['is_workspace_default'] for item in client.get('/api/models').json()}
+        assert listed == {default_id: True, other_id: False}
+        new_chat = client.post('/api/sessions', json={}).json()
+        assert new_chat['initial_model'] == {'id': default_id, 'name': 'Workspace primary'}
+        assert client.post('/api/sessions', json={'agent_id': agent['id']}).json().get('initial_model') is None
+        assert client.get(f"/api/agents/{agent['id']}").json()['model_config_id'] == other_id
+
+
+def test_workspace_default_switch_clear_and_delete(tmp_path):
+    app = create_app(tmp_path / 'defaults.sqlite3', data_dir=tmp_path / 'data', secret_store=MemorySecrets())
+    with TestClient(app) as client:
+        first, second = (create_test_model(client) for _ in range(2))
+        assert client.put(f'/api/models/{first}/workspace-default').status_code == 204
+        assert client.put(f'/api/models/{second}/workspace-default').status_code == 204
+        assert client.delete(f'/api/models/{first}/workspace-default').status_code == 204
+        assert [item['id'] for item in client.get('/api/models').json() if item['is_workspace_default']] == [second]
+        assert client.delete(f'/api/models/{second}/workspace-default').status_code == 204
+        assert client.post('/api/sessions', json={}).json()['initial_model'] is None
+        assert client.put(f'/api/models/{second}/workspace-default').status_code == 204
+        assert client.delete(f'/api/models/{second}').status_code == 204
+        assert client.post('/api/sessions', json={}).json()['initial_model'] is None
+        with database_connection(app.state.database_path) as connection:
+            assert not connection.execute("SELECT 1 FROM app_settings WHERE key='workspace_default_model'").fetchone()
+
+
+def test_default_cannot_be_set_without_a_saved_tested_credential(tmp_path):
+    secrets = MemorySecrets()
+    app = create_app(tmp_path / 'defaults.sqlite3', data_dir=tmp_path / 'data', secret_store=secrets)
+    with TestClient(app) as client:
+        first, second = (create_test_model(client) for _ in range(2))
+        assert client.put(f'/api/models/{first}/workspace-default').status_code == 204
+        with database_connection(app.state.database_path) as connection:
+            connection.execute('UPDATE model_configs SET last_tested_at=NULL WHERE id=?', (second,))
+        assert client.put(f'/api/models/{second}/workspace-default').status_code == 409
+        assert client.post('/api/sessions', json={}).json()['initial_model']['id'] == first
+        secrets.delete(f'model:{first}:api_key')
+        assert client.post('/api/sessions', json={}).json()['initial_model'] is None
+        assert client.delete(f'/api/models/{first}/credentials').status_code == 204
+        assert not any(item['is_workspace_default'] for item in client.get('/api/models').json())
+
+
+def test_failed_default_model_creation_leaves_previous_default(tmp_path):
+    def failed_connection(_request):
+        return httpx.Response(401, json={'error': {'message': 'bad key'}})
+
+    app = create_app(tmp_path / 'defaults.sqlite3', data_dir=tmp_path / 'data', secret_store=MemorySecrets(),
+                     http_transport=httpx.MockTransport(failed_connection))
+    with TestClient(app) as client:
+        previous = create_test_model(client)
+        assert client.put(f'/api/models/{previous}/workspace-default').status_code == 204
+        failed = client.post('/api/models', json={
+            'name': 'Failed model', 'base_url': 'https://example.test/v1',
+            'model': 'new', 'api_key': 'bad-key', 'is_workspace_default': True,
+        })
+        assert failed.status_code == 502
+        assert client.post('/api/sessions', json={}).json()['initial_model']['id'] == previous
+
+
 def test_model_update_test_connection_and_credential_rotation(tmp_path):
     requests = []
 

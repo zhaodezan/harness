@@ -7,7 +7,7 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "test": "vitest run src/knowledgeSearch.test.ts src/chartBlocks.test.ts src/chatLinks.test.ts src/chatScroll.test.ts src/components/workspaceFileTabs.test.ts"
+    "test": "vitest run src/evaluations.test.ts src/knowledgeSearch.test.ts src/knowledgeImportProgress.test.ts src/chartBlocks.test.ts src/chatLinks.test.ts src/chatScroll.test.ts src/components/workspaceFileTabs.test.ts src/knowledgeMaps/navigation.test.ts src/knowledgeMaps/selection.test.ts src/knowledgeMaps/structure.test.ts"
   },
   "dependencies": {
     "echarts": "^5.6.0",

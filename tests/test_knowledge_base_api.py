@@ -15,6 +15,7 @@ def test_knowledge_base_crud_upload_search_and_delete(tmp_path):
         assert created.status_code == 201
         knowledge_base = created.json()
         knowledge_base_id = knowledge_base["id"]
+        assert client.patch(f"/api/knowledge-bases/{knowledge_base_id}/settings", json={"confirm": True}).status_code == 200
 
         uploaded = client.post(
             f"/api/knowledge-bases/{knowledge_base_id}/documents",
@@ -23,6 +24,7 @@ def test_knowledge_base_crud_upload_search_and_delete(tmp_path):
         assert uploaded.status_code == 201
         document = uploaded.json()[0]
         assert document["status"] == "processing"
+        assert document["index_progress"] == {"stage": "queued"}
         wait_for_index(client)
         assert document["filename"] == "guide.md"
         assert "extracted_text" not in document
@@ -42,6 +44,8 @@ def test_knowledge_base_crud_upload_search_and_delete(tmp_path):
         assert 'Docker' in group['segments'][0]['text']
         listed = client.get(f"/api/knowledge-bases/{knowledge_base_id}/documents")
         assert listed.json()[0]["status"] == "ready"
+        assert listed.json()[0]["search_status"] == "lexical_only"
+        assert listed.json()[0]["index_progress"] is None
 
         renamed = client.patch(
             f"/api/knowledge-bases/{knowledge_base_id}", json={"name": "Renamed"}
@@ -60,6 +64,7 @@ def test_failed_upload_keeps_original_and_reference_blocks_delete(tmp_path):
     data_dir = tmp_path / "data"
     with TestClient(create_app(database, data_dir=data_dir)) as client:
         kb = client.post("/api/knowledge-bases", json={"name": "Docs"}).json()
+        assert client.patch('/api/knowledge-bases/' + kb['id'] + '/settings', json={'confirm': True}).status_code == 200
         response = client.post(
             f"/api/knowledge-bases/{kb['id']}/documents",
             files=[("files", ("broken.json", b"{", "application/json"))],
@@ -86,6 +91,7 @@ def test_upload_limit_and_manual_search_do_not_mutate_chat_or_memories(tmp_path)
     database = tmp_path / "knowledge.sqlite3"
     with TestClient(create_app(database, data_dir=tmp_path / "data")) as client:
         kb = client.post("/api/knowledge-bases", json={"name": "Notes"}).json()
+        assert client.patch('/api/knowledge-bases/' + kb['id'] + '/settings', json={'confirm': True}).status_code == 200
         too_large = client.post(
             f"/api/knowledge-bases/{kb['id']}/documents",
             files=[("files", ("large.txt", b"x" * (20 * 1024 * 1024 + 1), "text/plain"))],
@@ -114,6 +120,7 @@ def test_knowledge_base_routes_reject_unknown_ids_and_invalid_names(tmp_path):
 def test_upload_rejects_path_components_in_filename(tmp_path):
     with TestClient(create_app(tmp_path / "knowledge.sqlite3", data_dir=tmp_path / "data")) as client:
         kb = client.post("/api/knowledge-bases", json={"name": "Safe"}).json()
+        assert client.patch('/api/knowledge-bases/' + kb['id'] + '/settings', json={'confirm': True}).status_code == 200
         response = client.post(
             f"/api/knowledge-bases/{kb['id']}/documents",
             files=[("files", ("../escape.txt", b"text", "text/plain"))],

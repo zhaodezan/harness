@@ -67,10 +67,19 @@ def test_workspace_picker_handles_nullable_path_and_session_load_failure():
     assert "workspaceStatus.sessionId === sessionId" in app
     assert "workspaceStatus.epoch === epoch" in app
     assert "!workspaceReady" in app
-    assert "workspaceReady ? workspaceChoice : { group_id: null, execution_mode: 'local' }" in app
+    assert "workspaceReady ? workspaceChoice : DEFAULT_WORKSPACE_CHOICE" in app
     assert "重试加载历史" in app
     assert "[canChat, sessionId, historyRetry]" in app
-    assert "<WorkspacePicker sessionId={sessionId} disabled={busy || creatingSession}" in app
+    assert "<WorkspacePicker sessionId={sessionId} draftChoice={workspaceChoice} disabled={busy}" in app
+
+
+def test_new_chat_opens_a_draft_without_creating_a_session():
+    app = (FRONTEND / "App.tsx").read_text(encoding="utf-8")
+    new_chat = app[app.index("  const newChat ="):app.index("  const send =")]
+    assert "setSelectedSession('')" in new_chat
+    assert "createSession" not in new_chat
+    assert "attachSession" not in new_chat
+    assert "current === '' || list.some" in app  # refreshing history preserves an explicitly opened draft
 
 
 def test_config_page_uses_two_columns_and_has_autosave_status():

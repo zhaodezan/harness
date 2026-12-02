@@ -94,6 +94,52 @@ class RemoteEmbedding:
             raise EmbeddingUnavailable('远程 Embedding 不可用、输入超过服务限制或返回格式不匹配') from None
 
 
+def migrate_kb_policy(db):
+    db.execute('''CREATE TABLE kb_embedding_profiles (
+        space_id TEXT PRIMARY KEY, config_json TEXT NOT NULL, legacy_key INTEGER NOT NULL DEFAULT 0
+    )''')
+    for column in (
+        'settings_configured INTEGER NOT NULL DEFAULT 0',
+        'index_settings_locked INTEGER NOT NULL DEFAULT 0',
+        "vector_mode TEXT NOT NULL DEFAULT 'local' CHECK(vector_mode IN ('off','local','remote'))",
+        'remote_identity_json TEXT', 'remote_authorized INTEGER NOT NULL DEFAULT 0',
+    ):
+        db.execute(f'ALTER TABLE kb_index_state ADD COLUMN {column}')
+    row = db.execute("SELECT value_json FROM app_settings WHERE key='knowledge_embedding'").fetchone()
+    settings = EmbeddingSettings.model_validate_json(row[0]) if row else EmbeddingSettings()
+    remote = settings.provider == 'remote'
+    identity = settings.model_dump_json(exclude={'api_key', 'consent'}) if remote else None
+    if remote:
+        db.execute('INSERT INTO kb_embedding_profiles(space_id,config_json,legacy_key) VALUES (?,?,1)',
+                   (_space_id(settings), identity))
+    db.execute('''UPDATE kb_index_state SET settings_configured=1,index_settings_locked=1,
+        vector_mode=?, remote_identity_json=?, remote_authorized=?
+        WHERE EXISTS (SELECT 1 FROM knowledge_documents d WHERE d.knowledge_base_id=kb_index_state.base_id)''',
+        ('remote' if remote else 'local', identity, int(remote)))
+
+
+class EmbeddingBinding:
+    def __init__(self, manager, settings, *, available, key_name=None):
+        self.manager, self.settings, self.key_name = manager, settings, key_name
+        local = settings is not None and settings.provider == 'local'
+        self.space_id = (manager.override.space_id if local and manager.override is not None else
+                         _space_id(settings) if settings is not None else None)
+        self.ready = available and (not local or manager.override is not None or manager.local.ready)
+
+    async def encode(self, texts, *, kind):
+        if not self.ready:
+            raise EmbeddingUnavailable('Embedding 暂不可用')
+        if self.settings.provider == 'remote':
+            return await RemoteEmbedding(self.manager.http, self.settings.base_url, self.settings.model,
+                                         self.manager.secrets.get(self.key_name), dimension=self.settings.dimension).encode(texts, kind=kind)
+        if self.manager.override is not None:
+            return normalize_vectors(await self.manager.override.encode(texts, kind=kind))
+        try:
+            return normalize_vectors(await asyncio.to_thread(self.manager.local.encode, texts, kind))
+        except Exception:
+            raise EmbeddingUnavailable('本地 Embedding 加载或计算失败') from None
+
+
 class EmbeddingManager:
     def __init__(self, database_path, data_dir, http_client, secrets, override=None):
         self.database_path, self.http, self.secrets = database_path, http_client, secrets
@@ -108,26 +154,52 @@ class EmbeddingManager:
 
     @property
     def space_id(self):
-        return _space_id(self.settings) if self.override is None else self.override.space_id
+        return self.override.space_id if self.settings.provider == 'local' and self.override is not None else _space_id(self.settings)
 
     @property
     def ready(self):
         return self.override is not None or (self.settings.provider == 'remote' and bool(self.settings.dimension)) or (
             self.settings.provider == 'local' and self.local.ready)
 
+    def key_name(self, db, space):
+        row = db.execute('SELECT legacy_key FROM kb_embedding_profiles WHERE space_id=?', (space,)).fetchone()
+        return KEY_NAME if row and row['legacy_key'] else f'embedding:{space}:api_key'
+
+    def binding(self, db, state):
+        if state['vector_mode'] == 'off':
+            return EmbeddingBinding(self, None, available=False)
+        if state['vector_mode'] == 'local':
+            return EmbeddingBinding(self, EmbeddingSettings(), available=True)
+        settings = EmbeddingSettings.model_validate_json(state['remote_identity_json'])
+        space = _space_id(settings)
+        profile = db.execute('SELECT 1 FROM kb_embedding_profiles WHERE space_id=?', (space,)).fetchone()
+        return EmbeddingBinding(self, settings, available=bool(state['remote_authorized'] and profile and settings.dimension),
+                                key_name=self.key_name(db, space))
+
     def public(self):
         result = self.settings.model_dump(exclude={'api_key', 'consent'})
-        if self.settings.provider == 'local':
+        remote = self.settings.provider == 'remote'
+        if not remote:
             result.update(model=MODEL_ID, dimension=1024)
-        return {**result, 'ready': self.ready, 'installing': self.installation is not None and not self.installation.done(),
-                'error': self.install_error, 'key_configured': bool(self.secrets.get(KEY_NAME)) if self.settings.provider == 'remote' else False}
+        with database_connection(self.database_path) as db:
+            has_key = remote and bool(self.secrets.get(self.key_name(db, _space_id(self.settings))))
+        return {**result, 'ready': self.ready, 'local_ready': self.override is not None or self.local.ready,
+                'profile_id': _space_id(self.settings) if remote else None,
+                'installing': self.installation is not None and not self.installation.done(),
+                'error': self.install_error, 'key_configured': has_key}
+
+    def _test_key(self, settings):
+        if settings.api_key is not None:
+            return settings.api_key.get_secret_value()
+        if self.settings.provider == 'remote' and self.settings.base_url == settings.base_url:
+            with database_connection(self.database_path) as db:
+                return self.secrets.get(self.key_name(db, _space_id(self.settings)))
+        return None
 
     async def test(self, settings):
         if settings.provider != 'remote':
             raise EmbeddingUnavailable('请先安装本地模型，或选择远程服务进行连接测试')
-        supplied = settings.api_key.get_secret_value() if settings.api_key is not None else (
-            self.secrets.get(KEY_NAME) if self.settings.provider == 'remote' and self.settings.base_url == settings.base_url else None)
-        vector = await RemoteEmbedding(self.http, settings.base_url, settings.model, supplied).encode([TEST_TEXT], kind='query')
+        vector = await RemoteEmbedding(self.http, settings.base_url, settings.model, self._test_key(settings)).encode([TEST_TEXT], kind='query')
         return int(vector.shape[1])
 
     async def update(self, settings):
@@ -135,36 +207,24 @@ class EmbeddingManager:
             if settings.provider == 'remote':
                 if not settings.consent:
                     raise ValueError('启用远程 Embedding 前必须确认文档片段和查询会发送到此服务')
+                supplied = self._test_key(settings)
                 settings.dimension = await self.test(settings)
-                if settings.api_key is not None:
-                    key = settings.api_key.get_secret_value()
-                    if key:
-                        self.secrets.set(KEY_NAME, key)
-                    else:
-                        self.secrets.delete(KEY_NAME)
-                elif self.settings.provider != 'remote' or self.settings.base_url != settings.base_url:
-                    self.secrets.delete(KEY_NAME)
             else:
                 settings = EmbeddingSettings()
             payload = settings.model_dump_json(exclude={'api_key', 'consent'})
             with database_connection(self.database_path) as db:
+                db.execute('BEGIN IMMEDIATE')
+                if settings.provider == 'remote':
+                    space = _space_id(settings)
+                    key_name = self.key_name(db, space)
+                    if supplied:
+                        self.secrets.set(key_name, supplied)
+                    elif settings.api_key is not None:
+                        self.secrets.delete(key_name)
+                    db.execute('INSERT OR IGNORE INTO kb_embedding_profiles(space_id,config_json) VALUES (?,?)', (space, payload))
                 db.execute("INSERT INTO app_settings(key,value_json) VALUES ('knowledge_embedding',?) "
                            'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json', (payload,))
             self.settings = EmbeddingSettings.model_validate_json(payload)
-
-    async def encode(self, texts, *, kind):
-        if not self.ready:
-            raise EmbeddingUnavailable('本地 Embedding 模型未安装')
-        if self.override is not None:
-            return normalize_vectors(await self.override.encode(texts, kind=kind))
-        settings = self.settings
-        if settings.provider == 'remote':
-            return await RemoteEmbedding(self.http, settings.base_url, settings.model, self.secrets.get(KEY_NAME),
-                                         dimension=settings.dimension).encode(texts, kind=kind)
-        try:
-            return normalize_vectors(await asyncio.to_thread(self.local.encode, texts, kind))
-        except Exception:
-            raise EmbeddingUnavailable('本地 Embedding 加载或计算失败') from None
 
     def install(self, on_ready):
         if self.installation and not self.installation.done():

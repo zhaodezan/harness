@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 33
 
 
 def connect_database(database_path: str | Path) -> sqlite3.Connection:
@@ -532,6 +532,51 @@ def initialize_database(database_path: str | Path) -> None:
             if connection.execute("SELECT 1 FROM schema_migrations WHERE version=28").fetchone() is None:
                 initialize_index_schema(connection)
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (28)")
+            connection.commit()
+
+        if 29 not in applied:
+            from backend.app.evaluation.store import initialize_evaluation_schema
+
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=29").fetchone() is None:
+                initialize_evaluation_schema(connection)
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (29)")
+            connection.commit()
+
+        if 30 not in applied:
+            from backend.app.evaluation.store import migrate_rag_evaluations
+
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=30").fetchone() is None:
+                migrate_rag_evaluations(connection)
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (30)")
+            connection.commit()
+
+        if 31 not in applied:
+            from backend.app.kb.embedding import migrate_kb_policy
+
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=31").fetchone() is None:
+                migrate_kb_policy(connection)
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (31)")
+            connection.commit()
+
+        if 32 not in applied:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=32").fetchone() is None:
+                connection.execute("""UPDATE kb_index_state SET vector_mode='off',remote_identity_json=NULL,remote_authorized=0
+                    WHERE settings_configured=0 AND index_settings_locked=0 AND NOT EXISTS (
+                        SELECT 1 FROM knowledge_documents d WHERE d.knowledge_base_id=kb_index_state.base_id)""")
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (32)")
+            connection.commit()
+
+        if 33 not in applied:
+            from backend.app.knowledge_maps.store import initialize_map_schema
+
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=33").fetchone() is None:
+                initialize_map_schema(connection)
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (33)")
             connection.commit()
 
 

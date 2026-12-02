@@ -1,6 +1,6 @@
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 from backend.app.kb.types import ChunkDraft, ChunkSettings, ExtractedDocument
 
@@ -99,7 +99,7 @@ def _locator(spans):
     return result
 
 
-def make_chunks(document: ExtractedDocument, settings: ChunkSettings, tokenizer: Offsets) -> list[ChunkDraft]:
+def iter_chunks(document: ExtractedDocument, settings: ChunkSettings, tokenizer: Offsets) -> Iterator[ChunkDraft]:
     text = document.text
     if settings.strategy == 'symbols':
         ranges = (window for a, b in split_symbols(text, settings.separators)
@@ -109,7 +109,7 @@ def make_chunks(document: ExtractedDocument, settings: ChunkSettings, tokenizer:
     else:
         ranges = _bounded(text, 0, len(text), settings, tokenizer)
     ends = [span.end for span in document.spans]
-    chunks = []
+    ordinal = 0
     for start, end in ranges:
         if not text[start:end].strip():
             continue
@@ -119,5 +119,13 @@ def make_chunks(document: ExtractedDocument, settings: ChunkSettings, tokenizer:
             if span.start >= end:
                 break
             aligned.append(span)
-        chunks.append(ChunkDraft(len(chunks), start, end, text[start:end], _locator(aligned)))
-    return chunks
+        yield ChunkDraft(ordinal, start, end, text[start:end], _locator(aligned))
+        ordinal += 1
+
+
+def overlap_prefix_length(start: int, end: int, previous_end: int) -> int:
+    return max(0, min(previous_end, end) - start)
+
+
+def make_chunks(document: ExtractedDocument, settings: ChunkSettings, tokenizer: Offsets) -> list[ChunkDraft]:
+    return list(iter_chunks(document, settings, tokenizer))

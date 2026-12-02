@@ -5,6 +5,10 @@ from fastapi import HTTPException
 
 from backend.app.db import database_connection
 from backend.app.kb.retrieval import UnknownKnowledgeBase
+from backend.app.runtime.tool_trace import tool_trace_details
+
+_TRACE_LOCATOR_KEYS = ('page', 'page_end', 'line', 'line_end', 'paragraph', 'paragraph_end',
+                       'table', 'table_end', 'row', 'row_end')
 
 KNOWLEDGE_TOOL = {
     'name': 'search_knowledge_base', 'plugin_id': 'internal:knowledge', 'risk': 'read_only',
@@ -28,8 +32,13 @@ def knowledge_choices(db, agent_id):
             allowed = set(json.loads(row[0])) if row else set()
         except (ValueError, TypeError):
             allowed = set()
-    return [dict(row) for row in db.execute('SELECT id,name FROM knowledge_bases ORDER BY name COLLATE NOCASE,id')
-            if allowed is None or row['id'] in allowed]
+    return [{'id': row['id'], 'name': row['name'], 'vector_mode': row['vector_mode'],
+             'search_modes': ['lexical'] if row['vector_mode'] == 'off' or disabled_remote else ['lexical', 'semantic', 'hybrid'],
+             'remote_embedding': row['vector_mode'] == 'remote' and bool(row['remote_authorized'])}
+            for row in db.execute('SELECT b.id,b.name,s.vector_mode,s.remote_authorized FROM knowledge_bases b '
+                                  'JOIN kb_index_state s ON s.base_id=b.id ORDER BY b.name COLLATE NOCASE,b.id')
+            if allowed is None or row['id'] in allowed
+            for disabled_remote in [row['vector_mode'] == 'remote' and not row['remote_authorized']]]
 
 
 def require_knowledge_base(db, base_id, agent_id, draft=None):
@@ -37,6 +46,12 @@ def require_knowledge_base(db, base_id, agent_id, draft=None):
         raise HTTPException(404, '知识库不存在')
     if (draft is not None and base_id not in draft) or not any(row['id'] == base_id for row in knowledge_choices(db, agent_id)):
         raise HTTPException(403, '当前 Agent 未获此知识库的授权')
+
+
+def _search_query(arguments):
+    query = arguments.get('query') if isinstance(arguments, dict) and set(arguments) == {'query'} else None
+    query = query.strip() if isinstance(query, str) else ''
+    return query if 0 < len(query) <= 2000 else None
 
 
 class KnowledgeTurn:
@@ -57,10 +72,10 @@ class KnowledgeTurn:
                 return False
 
     async def search(self, arguments, messages):
-        query = arguments.get('query') if isinstance(arguments, dict) and set(arguments) == {'query'} else None
-        if not isinstance(query, str) or not 0 < len(query.strip()) <= 2000:
+        query = _search_query(arguments)
+        if query is None:
             return {'status': 'unavailable', 'reason': '请仅提供非空的检索查询。'}
-        normalized = query.strip().casefold()
+        normalized = query.casefold()
         if len(self.queries) >= 2 or normalized in self.queries:
             return {'status': 'unavailable', 'reason': '已检索或补搜次数已用完，请用现有证据回答。'}
         if not self._is_authorized():
@@ -73,7 +88,7 @@ class KnowledgeTurn:
             return {'status': 'unavailable', 'reason': '本轮剩余上下文不足以检索资料。'}
         self.queries.add(normalized)
         try:
-            result = await self.state.knowledge_search.search(base_id=self.base_id, query=query.strip(), mode=self.mode, max_chars=budget)
+            result = await self.state.knowledge_search.search(base_id=self.base_id, query=query, mode=self.mode, max_chars=budget)
         except UnknownKnowledgeBase:
             return {'status': 'unavailable', 'reason': '知识库已删除。'}
         if not self._is_authorized():
@@ -97,6 +112,23 @@ class KnowledgeTurn:
     def citations(self, answer, url_for):
         return [{**self.ledger[n], 'url': url_for(n, self.ledger[n]) if self.ledger[n]['original_available'] else None}
                 for n in cited_source_ids(answer, self.ledger.keys())]
+
+    def trace_details(self, arguments, result):
+        inputs = {'query': _search_query(arguments), 'knowledge_base_id': self.base_id, 'requested_mode': self.mode}
+        sources = []
+        for excerpt in result.get('excerpts', ()):
+            location = excerpt['locator']
+            sources.append({'cite': excerpt['cite'], 'file': excerpt['file'],
+                            'locator': {key: location[key] for key in _TRACE_LOCATOR_KEYS if type(location.get(key)) is int},
+                            'passage_count': sum(bool(passage) for passage in excerpt['passages'])})
+        summary = {'status': result['status'], 'effective_mode': result.get('effective_mode'), 'reason': result.get('reason'),
+                   'returned_groups': len(sources), 'returned_passages': sum(source['passage_count'] for source in sources),
+                   'sources': sources}
+        details = tool_trace_details(KNOWLEDGE_TOOL['name'], inputs, {'result': summary})
+        # This live-only payload is the same budgeted result the model receives.
+        # Do not run it through the generic, truncated tool preview.
+        details['knowledge_output'] = result
+        return details
 
     def trace_summary(self, result):
         names = list(dict.fromkeys(x['file'] for x in result.get('excerpts', ())))

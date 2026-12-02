@@ -98,19 +98,16 @@ def update_settings(db, base_id, overrides):
     state = get_state(db, base_id)
     previous = ChunkSettings.model_validate_json(state['settings_json'])
     desired = ChunkSettings.model_validate({**previous.model_dump(), **overrides})
-    rebuild = previous.fingerprint() != desired.fingerprint()
-    generation = state['target_generation'] + int(rebuild)
-    db.execute('UPDATE kb_index_state SET settings_json=?, target_generation=? WHERE base_id=?',
-               (desired.model_dump_json(), generation, base_id))
-    if rebuild:
-        if state['published_generation'] != state['target_generation']:
-            for table in ('kb_index_jobs', 'kb_chunks'):
-                db.execute(f'DELETE FROM {table} WHERE generation=? AND document_id IN '
-                           '(SELECT id FROM knowledge_documents WHERE knowledge_base_id=?)', (state['target_generation'], base_id))
-        for row in db.execute('SELECT id,content_revision FROM knowledge_documents WHERE knowledge_base_id=?', (base_id,)):
-            queue_job(db, row['id'], generation, row['content_revision'])
-        publish_generation(db, base_id)
-    return desired, rebuild
+    index_fields = ('strategy', 'chunk_tokens', 'overlap_tokens', 'separators')
+    if state['index_settings_locked'] and any(getattr(previous, field) != getattr(desired, field) for field in index_fields):
+        raise IndexSettingsLocked('文件已入库，分块设置不可更改；请新建知识库')
+    db.execute('UPDATE kb_index_state SET settings_json=? WHERE base_id=?', (desired.model_dump_json(), base_id))
+    if not state['index_settings_locked']:
+        db.execute('UPDATE kb_index_state SET published_chunk_settings_json=? WHERE base_id=?', (desired.model_dump_json(), base_id))
+
+
+class IndexSettingsLocked(ValueError):
+    pass
 
 
 def publish_generation(db, base_id):
@@ -133,10 +130,74 @@ def publish_generation(db, base_id):
                    '(SELECT id FROM knowledge_documents WHERE knowledge_base_id=?)', (target, base_id))
 
 
-def document_response(row, *, vector_ready=False):
+def read_chunk_page(db, document_id, generation, revision, offset, page_size):
+    key = (document_id, generation, revision)
+    scope = 'document_id=? AND generation=? AND document_revision=?'
+    total = db.execute(f'SELECT count(*) FROM kb_chunks WHERE {scope}', key).fetchone()[0]
+    if offset >= total:
+        return total, 0, []
+    previous = db.execute(f'SELECT end_offset FROM kb_chunks WHERE {scope} AND ordinal=?', (*key, offset - 1)).fetchone() if offset else None
+    rows = db.execute(f'''SELECT id, ordinal, start_offset, end_offset, body, locator_json
+                         FROM kb_chunks WHERE {scope} AND ordinal>=? ORDER BY ordinal LIMIT ?''',
+                      (*key, offset, page_size)).fetchall()
+    return total, previous['end_offset'] if previous else 0, rows
+
+
+def list_document_responses(db, base_id, space_id):
+    # Read jobs, published state and counts from one snapshot. Only a running
+    # vector job needs chunk counts; idle libraries incur no chunk scans.
+    rows = db.execute("""SELECT d.*, s.published_space_id, c.state AS chunk_state,
+        e.state AS vector_state, e.error_code AS vector_error,
+        EXISTS(SELECT 1 FROM kb_chunks k WHERE k.document_id=d.id
+               AND k.generation=s.published_generation AND k.document_revision=d.content_revision) AS has_chunks,
+        CASE WHEN e.state='done' AND s.published_space_id IS NOT e.target_key THEN EXISTS(
+            SELECT 1 FROM knowledge_documents p JOIN kb_index_jobs j ON j.document_id=p.id
+            WHERE p.knowledge_base_id=d.knowledge_base_id AND j.generation=s.published_generation
+                AND j.document_revision=p.content_revision AND j.phase='embed' AND j.target_key=e.target_key
+                AND j.state IN ('queued','running')
+        ) END AS waiting_for_publication,
+        CASE WHEN e.state='running' THEN (
+            SELECT count(*) FROM kb_chunks k WHERE k.document_id=e.document_id
+                AND k.generation=e.generation AND k.document_revision=e.document_revision
+        ) END AS total_chunks,
+        CASE WHEN e.state='running' THEN (
+            SELECT count(*) FROM kb_chunks k JOIN kb_vectors v ON v.chunk_id=k.id AND v.space_id=e.target_key
+            WHERE k.document_id=e.document_id AND k.generation=e.generation AND k.document_revision=e.document_revision
+        ) END AS completed_chunks
+        FROM knowledge_documents d JOIN kb_index_state s ON s.base_id=d.knowledge_base_id
+        LEFT JOIN kb_index_jobs c ON c.document_id=d.id AND c.generation=s.published_generation
+            AND c.document_revision=d.content_revision AND c.phase='chunk' AND c.target_key=''
+        LEFT JOIN kb_index_jobs e ON e.document_id=d.id AND e.generation=s.published_generation
+            AND e.document_revision=d.content_revision AND e.phase='embed' AND e.target_key=?
+        WHERE d.knowledge_base_id=? ORDER BY d.created_at DESC,d.rowid DESC""", (space_id, base_id))
+    result = []
+    for row in rows:
+        progress, index_error = None, None
+        if row['chunk_state'] in ('queued', 'running'):
+            progress = {'stage': 'parsing' if row['chunk_state'] == 'running' else 'queued'}
+        elif row['status'] == 'ready' and row['has_chunks']:
+            if row['vector_state'] == 'queued':
+                progress = {'stage': 'vector_queued'}
+            elif row['vector_state'] == 'running':
+                progress = {'stage': 'vectorizing', 'completed_chunks': row['completed_chunks'],
+                            'total_chunks': row['total_chunks']}
+            elif row['waiting_for_publication']:
+                progress = {'stage': 'publishing'}
+            elif row['vector_state'] == 'failed':
+                index_error = row['vector_error']
+        result.append(document_response(row, vector_ready=space_id is not None and row['published_space_id'] == space_id,
+                                        has_chunks=row['has_chunks'], index_progress=progress, index_error=index_error))
+    return result
+
+
+def document_response(row, *, vector_ready=False, has_chunks=False, index_progress=None, index_error=None):
     status = row['status']
-    search_status = ('indexing' if status == 'processing' else 'failed' if status == 'failed' else
-                     'no_text' if not row['char_count'] else 'searchable' if vector_ready else 'lexical_only')
+    parsing = index_progress and index_progress['stage'] in ('queued', 'parsing')
+    search_status = ('indexing' if status == 'processing' or parsing else 'failed' if status == 'failed' else
+                     'no_text' if not has_chunks else 'searchable' if vector_ready else 'lexical_only')
     response = {key: row[key] for key in ('id', 'knowledge_base_id', 'filename', 'extension', 'char_count', 'status', 'error',
                                          'created_at', 'updated_at', 'size_bytes', 'unsearchable_pages')}
-    return {**response, 'search_status': search_status, 'original_available': bool(row['stored_path'])}
+    if status == 'processing' and index_progress is None:
+        index_progress = {'stage': 'queued'}
+    return {**response, 'search_status': search_status, 'original_available': bool(row['stored_path']),
+            'index_progress': index_progress, 'index_error': index_error}

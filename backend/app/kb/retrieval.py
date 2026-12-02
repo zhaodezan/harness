@@ -1,13 +1,11 @@
-import asyncio
 import json
-import math
-from collections import Counter, OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict
 
 import numpy as np
 
 from backend.app.db import database_connection
-from backend.app.kb.chunking import lexical_terms
 from backend.app.kb.embedding import EmbeddingUnavailable
+from backend.app.kb.lexical_search import rank_lexical
 from backend.app.kb.storage import get_state, original_path
 from backend.app.kb.types import ChunkSettings
 
@@ -29,23 +27,6 @@ def reciprocal_ranking(lexical, semantic, lexical_weight):
 
 def neighbor_range(ordinal: int, count: int, each_side: int) -> range:
     return range(max(0, ordinal - each_side), min(count, ordinal + each_side + 1))
-
-
-def _bm25(rows, query):
-    terms = set(lexical_terms(query))
-    if not rows or not terms:
-        return []
-    average = sum(row['term_count'] for row in rows) / len(rows) or 1
-    indexed = [(row, {term: count for term, count in json.loads(row['terms_json']).items() if term in terms}) for row in rows]
-    df = Counter(term for _, matches in indexed for term in matches)
-    idf = {term: math.log1p((len(rows) - count + .5) / (count + .5)) for term, count in df.items()}
-    scores = []
-    for row, matches in indexed:
-        denominator = 1.5 * (.25 + .75 * row['term_count'] / average)
-        score = sum(idf[term] * count * 2.5 / (count + denominator) for term, count in matches.items())
-        if score > 0:
-            scores.append((score, row['id']))
-    return [i for _, i in sorted(scores, key=lambda item: (-item[0], item[1]))[:_TOP_K]]
 
 
 def _budgeted_groups(rows, direct, lexical, semantic, neighbors, max_chars, data_dir):
@@ -159,7 +140,7 @@ class KnowledgeSearch:
             semantic = []
             partial = bool(pending) or state['target_generation'] != state['published_generation']
             if mode != 'lexical' and reason is None:
-                if space != self.embedding.space_id or (rows and state['published_space_id'] != space):
+                if space != self.embedding.binding(db, state).space_id or (rows and state['published_space_id'] != space):
                     reason = '向量索引尚未就绪'
                 elif rows:
                     ids, matrix = self._vectors(db, base_id, state, space)
@@ -174,17 +155,15 @@ class KnowledgeSearch:
                     reason = '向量索引尚未就绪'
             if mode == 'semantic' and reason:
                 return {'requested_mode': mode, 'effective_mode': None, 'status': 'unavailable', 'reason': reason, 'groups': []}
-            lexical = _bm25(rows, query) if mode != 'semantic' else []
             settings = ChunkSettings.model_validate_json(state['settings_json'])
-            published = ChunkSettings.model_validate_json(state['published_chunk_settings_json'])
             effective = 'lexical' if mode == 'hybrid' and reason else mode
+            lexical = rank_lexical(rows, query, _TOP_K) if effective != 'semantic' else []
             direct = (lexical if effective == 'lexical' else semantic if effective == 'semantic' else
                       reciprocal_ranking(lexical, semantic, settings.lexical_weight))[:limit]
             status = 'degraded' if reason else 'partial' if partial else 'completed' if direct else 'empty'
             return {'requested_mode': mode, 'effective_mode': effective, 'status': status,
                     'reason': reason or ('部分文件或页面未参与当前索引，或索引正在重建' if partial else None),
-                    'groups': _budgeted_groups(rows, direct, lexical, semantic,
-                                               settings.neighbor_blocks if published.strategy == 'fixed' else 0,
+                    'groups': _budgeted_groups(rows, direct, lexical, semantic, settings.neighbor_blocks,
                                                max_chars, self.data_dir)}
 
     async def search(self, *, base_id, query, mode='hybrid', limit=5, max_chars=_CONTEXT):
@@ -193,15 +172,18 @@ class KnowledgeSearch:
             state = get_state(db, base_id)
             if state is None:
                 raise UnknownKnowledgeBase(base_id)
-        if mode != 'lexical':
-            space = self.embedding.space_id
-            if not self.embedding.ready:
+            binding = self.embedding.binding(db, state) if mode != 'lexical' else None
+        if binding is not None:
+            space = binding.space_id
+            if state['vector_mode'] == 'off':
+                reason = '此知识库未启用向量检索'
+            elif not binding.ready:
                 reason = 'Embedding 暂不可用'
             elif state['published_space_id'] != space:
                 reason = '向量索引尚未就绪'
             else:
                 try:
-                    vector = (await self.embedding.encode([query], kind='query'))[0]
+                    vector = (await binding.encode([query], kind='query'))[0]
                 except EmbeddingUnavailable:
                     reason = 'Embedding 查询失败'
         # The matrix cache and its SQLite reads stay on the event loop; search returns a

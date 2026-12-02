@@ -6,6 +6,7 @@ from fastapi.background import BackgroundTasks
 from fastapi.responses import JSONResponse, FileResponse
 from starlette.background import BackgroundTask
 from backend.app.kb.backup import create_archive, read_archive
+from backend.app.kb.embedding import EmbeddingSettings
 from backend.app.kb.storage import queue_document, save_original
 from backend.app.kb.types import ChunkSettings
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,7 +19,7 @@ router = APIRouter(prefix="/api/data", tags=["data transfer"])
 
 class ImportPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    format_version: int = Field(ge=1, le=2)
+    format_version: int = Field(ge=1, le=3)
     secrets_included: bool = False
     models: list[dict] = Field(default_factory=list, max_length=500)
     agents: list[dict] = Field(max_length=500)
@@ -82,10 +83,14 @@ def export_data(request: Request):
             "SELECT id,name,transport,command,args_json,cwd,url,enabled,env_names_json,created_at FROM mcp_servers ORDER BY rowid"
         ).fetchall()]
         knowledge_bases = [dict(row) for row in connection.execute(
-            "SELECT b.id,b.name,b.created_at,b.updated_at,s.settings_json FROM knowledge_bases b LEFT JOIN kb_index_state s ON s.base_id=b.id ORDER BY b.rowid"
+            "SELECT b.id,b.name,b.created_at,b.updated_at,s.settings_json,s.settings_configured,s.index_settings_locked, "
+            "s.vector_mode,s.remote_identity_json FROM knowledge_bases b JOIN kb_index_state s ON s.base_id=b.id ORDER BY b.rowid"
         ).fetchall()]
         for base in knowledge_bases:
             base["settings"] = json.loads(base.pop("settings_json") or "{}")
+            base["settings_configured"] = bool(base["settings_configured"])
+            base["index_settings_locked"] = bool(base["index_settings_locked"])
+            base["remote_embedding"] = json.loads(base.pop("remote_identity_json") or "null")
         knowledge_documents = [dict(row) for row in connection.execute(
             "SELECT id,knowledge_base_id,filename,extension,extracted_text,char_count,status,error,created_at,updated_at "
             "FROM knowledge_documents ORDER BY rowid"
@@ -105,7 +110,7 @@ def export_data(request: Request):
             server["args"] = json.loads(server.pop("args_json") or "[]")
             server["env_names"] = json.loads(server.pop("env_names_json") or "[]")
     return JSONResponse(
-        {"format_version": 2, "models": models, "agents": agents, "sessions": sessions,
+        {"format_version": 3, "models": models, "agents": agents, "sessions": sessions,
          "messages": messages, "memories": memories, "prompt_versions": prompts,
          "mcp_servers": mcp_servers, "knowledge_bases": knowledge_bases,
          "knowledge_documents": knowledge_documents, "database_connections": database_configs,
@@ -122,9 +127,8 @@ def preview_import(payload: ImportPayload, request: Request):
         existing_names = {row[0] for row in connection.execute("SELECT name FROM mcp_servers")}
     conflicts = sorted({name for name in incoming_names if name in existing_names})
     warnings = []
-    remote_confirmation = bool(payload.knowledge_documents and request.app.state.knowledge_embedding.settings.provider == 'remote')
-    if remote_confirmation:
-        warnings.append('当前使用远程 Embedding。恢复知识库后，文档片段将发送至已配置的服务；请确认后再导入。')
+    if any(base.get('vector_mode') == 'remote' for base in payload.knowledge_bases):
+        warnings.append('远程知识库恢复后仅支持全文检索，需在库的高级设置重新确认原 Embedding 服务。')
     if payload.secrets_included:
         warnings.append("文件声明包含凭据，但出于安全原因不会导入任何密钥。")
     if payload.models or (payload.format_version == 1 and payload.agents):
@@ -146,19 +150,12 @@ def preview_import(payload: ImportPayload, request: Request):
         "scheduled_tasks": len(payload.scheduled_tasks),
         "mcp_name_conflicts": conflicts,
         "warnings": warnings,
-        "remote_embedding_confirmation": remote_confirmation,
         "secrets_imported": 0,
     }
 
 
-def _confirm_remote_restore(payload, request, confirmed):
-    if (payload.knowledge_documents and request.app.state.knowledge_embedding.settings.provider == 'remote' and not confirmed):
-        raise HTTPException(409, '请确认恢复资料将发送至当前远程 Embedding 服务')
-
-
 @router.post("/import")
-async def import_data(payload: ImportPayload, request: Request, background_tasks: BackgroundTasks, confirm_remote_embedding: bool = False):
-    _confirm_remote_restore(payload, request, confirm_remote_embedding)
+async def import_data(payload: ImportPayload, request: Request, background_tasks: BackgroundTasks):
     result = _import_data(payload, request, background_tasks, {})
     request.app.state.knowledge_indexer.schedule()
     return result
@@ -187,6 +184,8 @@ def _import_data(payload, request, background_tasks, originals):
             raise HTTPException(status_code=422, detail="导入文件中的智能体名称无效")
     try:
         with database_connection(request.app.state.database_path) as connection:
+            bases_with_documents = {d.get("knowledge_base_id") for d in payload.knowledge_documents
+                                    if isinstance(d.get("knowledge_base_id"), str)}
             for knowledge_base in payload.knowledge_bases:
                 old_id = knowledge_base.get("id")
                 name = knowledge_base.get("name")
@@ -200,8 +199,25 @@ def _import_data(payload, request, background_tasks, originals):
                     (new_id, name.strip()),
                 )
                 settings = ChunkSettings.model_validate(knowledge_base.get('settings', {})).model_dump_json()
-                connection.execute('INSERT INTO kb_index_state(base_id,settings_json,published_chunk_settings_json) VALUES (?,?,?)',
-                                   (new_id, settings, settings))
+                locked = old_id in bases_with_documents or (payload.format_version >= 3 and knowledge_base.get('index_settings_locked') is True)
+                configured = locked or (payload.format_version >= 3 and knowledge_base.get('settings_configured') is True)
+                mode = knowledge_base.get('vector_mode', 'off') if payload.format_version >= 3 and configured else 'off'
+                identity = None
+                if mode not in ('off', 'local', 'remote'):
+                    raise HTTPException(422, '导入文件包含无效的向量索引设置')
+                if mode == 'remote':
+                    remote = knowledge_base.get('remote_embedding')
+                    if not isinstance(remote, dict):
+                        raise HTTPException(422, '备份缺少远程 Embedding 模型')
+                    remote_settings = EmbeddingSettings.model_validate({k: remote.get(k, default) for k, default in {
+                        'provider': 'remote', 'base_url': '', 'model': '', 'model_version': '', 'dimension': None,
+                    }.items()})
+                    if remote_settings.provider != 'remote' or not remote_settings.dimension:
+                        raise HTTPException(422, '备份中的远程 Embedding 模型无效')
+                    identity = remote_settings.model_dump_json(exclude={'api_key', 'consent'})
+                connection.execute('''INSERT INTO kb_index_state(base_id,settings_json,published_chunk_settings_json,
+                    settings_configured,index_settings_locked,vector_mode,remote_identity_json) VALUES (?,?,?,?,?,?,?)''',
+                    (new_id, settings, settings, int(configured), int(locked), mode, identity))
                 imported_knowledge_bases.append({"id": new_id, "name": name.strip()})
 
             document_ids: set[str] = set()
@@ -359,7 +375,7 @@ def _import_data(payload, request, background_tasks, originals):
                     raise HTTPException(status_code=422, detail="导入文件中的插件授权设置无效")
                 if not isinstance(selected, list) or not all(isinstance(item, str) for item in selected):
                     raise HTTPException(status_code=422, detail="导入文件中的 Skills 设置无效")
-                if payload.format_version == 2:
+                if payload.format_version >= 2:
                     old_model_id = agent.get("model_config_id")
                     if "model_config_id" in agent and old_model_id is None:
                         new_model_id = None
@@ -549,9 +565,8 @@ async def preview_archive(request: Request, file: UploadFile = File(...)):
 
 
 @router.post('/import-archive')
-async def import_archive(request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...), confirm_remote_embedding: bool = False):
+async def import_archive(request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     payload, originals = await _archive_payload(file)
-    _confirm_remote_restore(payload, request, confirm_remote_embedding)
     result = _import_data(payload, request, background_tasks, originals)
     request.app.state.knowledge_indexer.schedule()
     return result

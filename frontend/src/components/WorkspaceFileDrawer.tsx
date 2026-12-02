@@ -306,7 +306,7 @@ export function WorkspaceFileDrawer({
       <div><strong>工作区文件</strong><small>{canBrowse ? workspacePath : executionMode === 'sandbox' ? '沙箱会话没有可浏览的本机工作区' : '当前会话没有可浏览的工作区'}</small></div>
       <button type="button" aria-label="关闭文件抽屉" onClick={closeDrawer}>×</button>
     </header>
-    {!canBrowse && !activeWeb ? <div className="workspace-file-empty">{executionMode === 'sandbox' ? '此会话在 Docker 沙箱中运行，不访问本机文件。' : '请选择本机工作区后查看文件。'}</div> : <>
+    {!canBrowse && !activeWeb ? <div className="workspace-file-empty">{executionMode === 'sandbox' ? '此会话在 Docker 沙箱中运行，不访问本机文件。' : !sessionId ? '发送第一条消息后，即可浏览此会话的工作区文件。' : '请选择本机工作区后查看文件。'}</div> : <>
       {canBrowse && <div className="workspace-file-tree" aria-label="工作区文件列表">
         {loadingRoot && <div className="workspace-file-state">正在加载文件…</div>}
         {directoryError && <div className="workspace-file-state error" role="alert">{directoryError}<button type="button" onClick={() => void loadDirectory('')}>重试</button></div>}

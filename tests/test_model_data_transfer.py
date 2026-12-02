@@ -30,7 +30,7 @@ def test_v2_backup_exports_model_profiles_without_secrets_and_remaps_reference(t
         exported = client.get("/api/data/export")
         payload = exported.json()
 
-    assert payload["format_version"] == 2
+    assert payload["format_version"] == 3
     assert len(payload["models"]) == 1
     assert "secret-value" not in exported.text
     assert "api_key" not in payload["models"][0]

@@ -20,7 +20,7 @@ def test_scheduled_task_backup_restores_disabled_and_unconfirmed_without_history
                 (task_id,),
             )
         exported = client.get("/api/data/export").json()
-        assert exported["format_version"] == 2
+        assert exported["format_version"] == 3
         assert len(exported["scheduled_tasks"]) == 1
         assert exported["scheduled_tasks"][0]["script"] == "print('backup')"
         assert "scheduled_task_runs" not in exported

@@ -29,8 +29,10 @@ async def update_embedding(payload: EmbeddingSettings, request: Request):
         raise HTTPException(422, str(error)) from None
     except EmbeddingUnavailable as error:
         raise HTTPException(409, str(error)) from None
-    state.knowledge_indexer.refresh_vectors()
-    return state.knowledge_embedding.public()
+    manager = state.knowledge_embedding
+    if manager.settings.provider == 'remote':
+        state.knowledge_indexer.refresh_vectors(vector_mode='remote', space_id=manager.space_id)
+    return manager.public()
 
 
 class InstallRequest(BaseModel):
@@ -42,5 +44,5 @@ async def install_embedding(payload: InstallRequest, request: Request):
     if not payload.confirm:
         raise HTTPException(422, '请确认下载本地 Embedding 模型')
     state = request.app.state
-    state.knowledge_embedding.install(state.knowledge_indexer.refresh_vectors)
+    state.knowledge_embedding.install(lambda: state.knowledge_indexer.refresh_vectors(vector_mode='local'))
     return state.knowledge_embedding.public()
