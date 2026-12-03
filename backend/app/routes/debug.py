@@ -91,7 +91,7 @@ async def debug_agent(agent_id: str, payload: DebugRequest, request: Request):
     return await prepare_debug_run(agent_id, payload, request)
 
 
-async def prepare_debug_run(agent_id: str, payload: DebugRequest, request: Request, *, evaluation=False):
+async def prepare_debug_run(agent_id: str, payload: DebugRequest, request: Request, *, evaluation=False, expected_model=None):
     if not evaluation:
         await validate_execution_mode(request, payload.workspace.execution_mode if payload.workspace else 'local')
     config = payload.config
@@ -108,6 +108,8 @@ async def prepare_debug_run(agent_id: str, payload: DebugRequest, request: Reque
                                config.context_window, config.selected_knowledge_bases) if payload.knowledge_base_id is not None else None)
     if model is None or not model["base_url"] or not model["model"]:
         raise HTTPException(status_code=409, detail="调试配置引用的 Model 不存在或配置不完整")
+    if expected_model is not None and (model['base_url'], model['model']) != expected_model:
+        raise HTTPException(409, 'Agent 模型服务地址或模型标识已变更，请重新确认后运行。')
     api_key = request.app.state.secret_store.get(f"model:{config.model_config_id}:api_key")
     if not api_key:
         raise HTTPException(status_code=409, detail="请先为调试配置所选 Model 保存 API 密钥")

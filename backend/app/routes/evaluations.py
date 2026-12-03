@@ -1,7 +1,9 @@
 import json
+from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 from backend.app.db import database_connection
 from backend.app.kb.storage import get_state
@@ -12,6 +14,56 @@ from backend.app.evaluation.rag import capture_corpus, run_rag_case, snapshot_ca
 from backend.app.evaluation.types import AgentSuite, EvaluationKind, RagSuite, RunStart
 
 router = APIRouter(prefix='/api/evaluations', tags=['evaluations'])
+
+
+class DimensionInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    scenario_type: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    prompt: Annotated[str, StringConstraints(min_length=1, max_length=8000)]
+
+    @field_validator('prompt')
+    @classmethod
+    def prompt_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('Prompt 不能为空')
+        return value
+
+
+@router.get('/dimensions')
+def list_dimensions(request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        return [dict(row) for row in db.execute('''SELECT id,name,scenario_type,description,prompt
+                                                   FROM evaluation_dimensions ORDER BY rowid''')]
+
+
+@router.post('/dimensions', status_code=201)
+def create_dimension(payload: DimensionInput, request: Request):
+    dimension = {**payload.model_dump(), 'id': uuid4().hex}
+    with database_connection(request.app.state.database_path) as db:
+        db.execute('''INSERT INTO evaluation_dimensions(id,name,scenario_type,description,prompt)
+                      VALUES(:id,:name,:scenario_type,:description,:prompt)''', dimension)
+    return dimension
+
+
+@router.put('/dimensions/{dimension_id}')
+def update_dimension(dimension_id: str, payload: DimensionInput, request: Request):
+    dimension = {**payload.model_dump(), 'id': dimension_id}
+    with database_connection(request.app.state.database_path) as db:
+        if not db.execute('''UPDATE evaluation_dimensions SET name=:name,scenario_type=:scenario_type,
+                             description=:description,prompt=:prompt WHERE id=:id''', dimension).rowcount:
+            raise HTTPException(404, '测评维度不存在')
+    return dimension
+
+
+@router.delete('/dimensions/{dimension_id}', status_code=204)
+def delete_dimension(dimension_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        if not db.execute('DELETE FROM evaluation_dimensions WHERE id=?', (dimension_id,)).rowcount:
+            raise HTTPException(404, '测评维度不存在')
+    return Response(status_code=204)
 
 
 def _public_suite(row):
@@ -109,7 +161,7 @@ def list_runs(request: Request, kind: EvaluationKind | None = None, limit: int =
         return [dict(row) for row in db.execute('''SELECT id,kind,status,created_at,finished_at,
             json_extract(snapshot_json,'$.name') AS name, json_extract(snapshot_json,'$.agent_name') AS agent_name,
             json_array_length(snapshot_json,'$.cases') AS total, json_array_length(results_json) AS finished
-            FROM evaluation_runs WHERE (? IS NULL OR kind=?) ORDER BY rowid DESC LIMIT ?''', (kind, kind, limit))]
+            FROM evaluation_runs WHERE kind<>'task' AND (? IS NULL OR kind=?) ORDER BY rowid DESC LIMIT ?''', (kind, kind, limit))]
 
 
 @router.post('/runs', status_code=202)
@@ -178,7 +230,7 @@ def _enqueue(state, kind, snapshot, cases, runner, *, timeout):
 @router.get('/runs/{run_id}')
 def get_run(run_id: str, request: Request):
     run = read_run(request.app.state.database_path, run_id)
-    if run is None:
+    if run is None or run['kind'] == 'task':
         raise HTTPException(404, '评测记录不存在')
     if run['kind'] == 'rag':
         snapshot = run['snapshot']
@@ -188,6 +240,9 @@ def get_run(run_id: str, request: Request):
 
 @router.post('/runs/{run_id}/cancel')
 async def cancel_run(run_id: str, request: Request):
+    with database_connection(request.app.state.database_path) as db:
+        if db.execute("SELECT 1 FROM evaluation_runs WHERE id=? AND kind='task'", (run_id,)).fetchone():
+            raise HTTPException(404, '评测记录不存在')
     if not await request.app.state.evaluation_service.cancel(run_id):
         raise HTTPException(409, '评测不存在或已结束')
     return {'cancelled': True}
@@ -197,7 +252,7 @@ async def cancel_run(run_id: str, request: Request):
 def delete_run(run_id: str, request: Request):
     with database_connection(request.app.state.database_path) as db:
         db.execute('BEGIN IMMEDIATE')
-        row = db.execute('SELECT status FROM evaluation_runs WHERE id=?', (run_id,)).fetchone()
+        row = db.execute("SELECT status FROM evaluation_runs WHERE id=? AND kind<>'task'", (run_id,)).fetchone()
         if row is None:
             raise HTTPException(404, '评测记录不存在')
         if row['status'] in ACTIVE:

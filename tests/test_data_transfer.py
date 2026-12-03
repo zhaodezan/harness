@@ -103,7 +103,33 @@ def test_export_and_import_round_trip_agent_sessions_and_messages_without_secret
     assert [item["content"] for item in messages] == ["question"]
 
 
-def test_backup_does_not_transfer_local_image_references(tmp_path):
+def test_export_and_legacy_import_only_preserve_global_memories(tmp_path):
+    source = create_app(tmp_path / "memory-source.sqlite3")
+    with TestClient(source) as client:
+        agent = create_test_agent(client, {"name": "Legacy"}).json()
+        assert client.post("/api/memories", json={"content": "source global"}).status_code == 201
+        payload = client.get("/api/data/export").json()
+        assert all(memory["scope"] == "global" for memory in payload["memories"])
+        payload["memories"].extend([
+            {
+                "id": "legacy-global", "content": "restored global", "scope": "global", "agent_id": None,
+                "source": "user_confirmed", "created_at": "2025-01-01", "updated_at": "2025-01-01",
+            },
+            {
+                "id": "legacy-agent", "content": "must not return", "scope": "agent", "agent_id": agent["id"],
+                "source": "user_confirmed", "created_at": "2025-01-01", "updated_at": "2025-01-01",
+            },
+        ])
+
+    target = create_app(tmp_path / "memory-target.sqlite3")
+    with TestClient(target) as client:
+        response = client.post("/api/data/import", json=payload)
+        restored = client.get("/api/memories").json()
+
+    assert response.status_code == 200, response.text
+    assert {memory["content"] for memory in restored} == {"source global", "restored global"}
+    assert all(memory["scope"] == "global" and memory["agent_id"] is None for memory in restored)
+
     db = tmp_path / 'session.sqlite3'
     with TestClient(create_app(db, data_dir=tmp_path / 'data')) as client:
         session = client.post('/api/sessions', json={}).json()['id']

@@ -1,6 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { emptyCase, reportProgress, serializeSuite, trendLabel } from './evaluations';
+import { emptyCase, evaluationDimensionRows, reportProgress, serializeDimension, serializeSuite, trendLabel } from './evaluations';
 import { emptyRagSuite, formatRagScore, serializeRagSuite } from './ragEvaluation';
+
+describe('evaluation dimension catalog', () => {
+  const draft = { name: ' 准确性 ', scenario_type: ' 产品问答 ', description: ' 衡量正确性 ', prompt: '5 分：正确\n  附依据\n3 分：部分正确\n' };
+
+  it('renumbers the filtered rows without reordering them', () => {
+    const one = { ...draft, id: 'one', scenario_type: '产品问答' };
+    const two = { ...draft, id: 'two', scenario_type: '售后' };
+    const three = { ...one, id: 'three' };
+    expect(evaluationDimensionRows([one, two, three], '产品问答')).toEqual([
+      { number: 1, dimension: one }, { number: 2, dimension: three },
+    ]);
+  });
+
+  it('trims metadata, omits the ID, and preserves rubric whitespace', () => {
+    const dimension = { ...draft, id: 'one' };
+    expect(serializeDimension(dimension)).toEqual({
+      name: '准确性', scenario_type: '产品问答', description: '衡量正确性', prompt: draft.prompt,
+    });
+  });
+});
 
 const testCase = { ...emptyCase(), name: 'Case', prompt: ' question ', checks: [{ kind: 'answer_contains' as const, value: ' answer ' }] };
 

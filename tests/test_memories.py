@@ -1,52 +1,57 @@
+import pytest
 from fastapi.testclient import TestClient
 
-from backend.app.db import database_connection
 from backend.app.main import create_app
-from model_test_utils import create_test_agent
 
 
-def test_memory_is_persistent_and_scoped_to_global_or_agent(tmp_path):
+def test_global_memory_crud_is_persistent(tmp_path):
     with TestClient(create_app(tmp_path / "memory.sqlite3")) as client:
-        agent = create_test_agent(client, {"name": "Writing"}).json()
-        other = create_test_agent(client, {"name": "Research"}).json()
-        saved = client.post("/api/memories", json={
-            "content": "用户偏好简洁、条理清楚的中文回答",
-            "scope": "agent", "agent_id": agent["id"], "source": "user_confirmed",
-        })
-        assert saved.status_code == 201
-        assert "items" not in saved.json()
-        listed = client.get(f"/api/memories?agent_id={agent['id']}").json()
-        assert len(listed) == 1
-        assert client.get(f"/api/memories?agent_id={other['id']}").json() == []
+        created = client.post("/api/memories", json={"content": "用户偏好简洁、条理清楚的中文回答"})
+        assert created.status_code == 201
+        saved = created.json()
+        assert saved["scope"] == "global"
+        assert saved["agent_id"] is None
 
-        memory_id = saved.json()["id"]
-        assert client.patch(f"/api/memories/{memory_id}", json={"content": "偏好简洁中文"}).status_code == 200
-        assert client.delete(f"/api/memories/{memory_id}").status_code == 204
+        listed = client.get("/api/memories?scope=global").json()
+        assert [item["id"] for item in listed] == [saved["id"]]
+
+        updated = client.patch(f"/api/memories/{saved['id']}", json={"content": "偏好简洁中文"})
+        assert updated.status_code == 200
+        assert updated.json()["content"] == "偏好简洁中文"
+
+        assert client.delete(f"/api/memories/{saved['id']}").status_code == 204
         assert client.get("/api/memories").json() == []
 
 
-def test_scoped_memory_management_never_clears_other_scopes(tmp_path):
-    path = tmp_path / "memory.sqlite3"
-    with TestClient(create_app(path)) as client:
-        with database_connection(path) as connection:
-            connection.execute("INSERT INTO agents(id,name) VALUES('agent','Writing'), ('other','Research')")
-        global_scope = {"scope": "global"}
-        agent_scope = {"scope": "agent", "agent_id": "agent"}
-        other_scope = {"scope": "agent", "agent_id": "other"}
-        for scope, text in [(global_scope, "global"), (agent_scope, "dedicated"), (other_scope, "other")]:
-            assert client.post("/api/memories", json={**scope, "content": text}).status_code == 201
-        assert [row["content"] for row in client.get("/api/memories", params=global_scope).json()] == ["global"]
-        assert [row["content"] for row in client.get("/api/memories", params=agent_scope).json()] == ["dedicated"]
-        assert client.delete("/api/memories", params={"scope": "agent"}).status_code == 422
-        assert client.delete("/api/memories", params=global_scope).status_code == 204
-        assert client.delete("/api/memories", params=agent_scope).status_code == 204
-        assert [row["content"] for row in client.get("/api/memories").json()] == ["other"]
-
-
-def test_memory_rejects_agent_scope_without_agent_id(tmp_path):
+def test_memory_creation_rejects_agent_scope_and_agent_id(tmp_path):
     with TestClient(create_app(tmp_path / "memory.sqlite3")) as client:
-        response = client.post("/api/memories", json={
-            "content": "preference", "scope": "agent", "source": "user_confirmed"
-        })
+        responses = [
+            client.post("/api/memories", json={"content": "private", "scope": "agent", "agent_id": "agent"}),
+            client.post("/api/memories", json={"content": "private", "agent_id": "agent"}),
+        ]
+
+    assert [response.status_code for response in responses] == [422, 422]
+
+
+@pytest.mark.parametrize(
+    "method,url,params",
+    [
+        ("get", "/api/memories", {"scope": "agent", "agent_id": "agent"}),
+        ("get", "/api/memories", {"scope": "global", "agent_id": "agent"}),
+        ("delete", "/api/memories", {"scope": "agent", "agent_id": "agent"}),
+        ("delete", "/api/memories", {"scope": "global", "agent_id": "agent"}),
+    ],
+)
+def test_memory_list_and_clear_reject_agent_scope(method, url, params, tmp_path):
+    with TestClient(create_app(tmp_path / "memory.sqlite3")) as client:
+        response = getattr(client, method)(url, params=params)
 
     assert response.status_code == 422
+
+
+def test_global_clear_only_removes_global_memories(tmp_path):
+    with TestClient(create_app(tmp_path / "memory.sqlite3")) as client:
+        saved = client.post("/api/memories", json={"content": "global"}).json()
+        assert client.delete("/api/memories?scope=global").status_code == 204
+        assert client.get("/api/memories").json() == []
+        assert saved["scope"] == "global"

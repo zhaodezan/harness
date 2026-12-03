@@ -45,4 +45,4 @@ def test_plugin_library_agent_cards_expose_delete_action_and_delete_api():
     assert "/agents/${agent.id}" in app
     assert "method: 'DELETE'" in app
     assert "会话" in app and "消息" in app
-    assert "专属记忆" in app and "Prompt" in app
+    assert "专属记忆" not in app and "Prompt" in app

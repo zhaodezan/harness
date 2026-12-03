@@ -1,6 +1,4 @@
-export type ChartBlock =
-  | { type: 'text'; content: string }
-  | { type: 'chart'; source: string; option?: Record<string, unknown>; error?: string };
+export type ChartBlock = { source: string; option?: Record<string, unknown>; error?: string };
 
 const MAX_CHART_BYTES = 256 * 1024;
 const MAX_CHARTS_PER_MESSAGE = 20;
@@ -62,27 +60,24 @@ function parseOption(source: string): { option?: Record<string, unknown>; error?
   return { option };
 }
 
-export function parseChartBlocks(content: string): ChartBlock[] {
-  const blocks: ChartBlock[] = [];
-  const fence = /```echarts[ \t]*\r?\n([\s\S]*?)\r?\n```/g;
-  let cursor = 0;
+export function createChartBlockParser(): (code: string) => ChartBlock | null {
+  const encoder = new TextEncoder();
   let chartCount = 0;
   let chartBytes = 0;
-  let match: RegExpExecArray | null;
-  while ((match = fence.exec(content)) !== null) {
-    if (chartCount >= MAX_CHARTS_PER_MESSAGE) break;
-    const source = match[1].trim();
-    if (source.length > MAX_TOTAL_CHART_BYTES) break;
-    const size = new TextEncoder().encode(source).byteLength;
-    if (chartBytes + size > MAX_TOTAL_CHART_BYTES) break;
-    if (match.index > cursor) blocks.push({ type: 'text', content: content.slice(cursor, match.index) });
-    blocks.push({ type: 'chart', source, ...parseOption(source) });
+  let exhausted = false;
+  return (code) => {
+    if (exhausted || chartCount >= MAX_CHARTS_PER_MESSAGE) return null;
+    const source = code.trim();
+    const remaining = MAX_TOTAL_CHART_BYTES - chartBytes;
+    const size = source.length > remaining ? remaining + 1 : encoder.encode(source).byteLength;
+    if (size > remaining) {
+      exhausted = true;
+      return null;
+    }
     chartCount += 1;
     chartBytes += size;
-    cursor = fence.lastIndex;
-  }
-  if (cursor < content.length) blocks.push({ type: 'text', content: content.slice(cursor) });
-  return blocks.length ? blocks : [{ type: 'text', content }];
+    return { source, ...parseOption(source) };
+  };
 }
 
 /** Force non-HTML tooltip rendering; JSON configuration never supplies executable callbacks. */

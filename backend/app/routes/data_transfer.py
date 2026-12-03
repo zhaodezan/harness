@@ -74,7 +74,8 @@ def export_data(request: Request):
         for message in messages:
             message['metadata_json'] = _portable_message_metadata(message['metadata_json'])
         memories = [dict(row) for row in connection.execute(
-            "SELECT id,content,scope,agent_id,source,created_at,updated_at FROM memories ORDER BY rowid"
+            "SELECT id,content,scope,agent_id,source,created_at,updated_at FROM memories "
+            "WHERE scope = 'global' AND agent_id IS NULL ORDER BY rowid"
         ).fetchall()]
         prompts = [dict(row) for row in connection.execute(
             "SELECT id,agent_id,content,created_at FROM prompt_versions ORDER BY rowid"
@@ -461,14 +462,14 @@ def _import_data(payload, request, background_tasks, originals):
                         (uuid4().hex, agent_id, prompt["content"][:20000]),
                     )
             for memory in payload.memories:
-                scope = memory.get("scope", "global")
-                agent_id = agent_map.get(str(memory.get("agent_id", ""))) if scope == "agent" else None
+                if memory.get("scope", "global") != "global" or memory.get("agent_id") is not None:
+                    continue
                 content = memory.get("content")
-                if not isinstance(content, str) or scope not in {"global", "agent"} or (scope == "agent" and agent_id is None):
+                if not isinstance(content, str):
                     continue
                 connection.execute(
                     "INSERT INTO memories(id,content,scope,agent_id,source) VALUES(?,?,?,?,?)",
-                    (uuid4().hex, content[:2000], scope, agent_id, "user_confirmed"),
+                    (uuid4().hex, content[:2000], "global", None, "user_confirmed"),
                 )
             mcp_imported = 0
             for server in payload.mcp_servers:

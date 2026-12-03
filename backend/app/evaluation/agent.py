@@ -89,7 +89,8 @@ async def run_agent_case(request, snapshot, case):
     ), messages=[{'role': 'user', 'content': case['prompt']}], knowledge_base_id=case['knowledge_base_id'],
        knowledge_search_mode=case['knowledge_search_mode'])
     try:
-        response = await prepare_debug_run(snapshot['agent_id'], payload, request, evaluation=True)
+        response = await prepare_debug_run(snapshot['agent_id'], payload, request, evaluation=True,
+                                           expected_model=(target['base_url'], target['model']))
     except HTTPException as exc:
         return {'status': 'error', 'reason': str(exc.detail)}
 

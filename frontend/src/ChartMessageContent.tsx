@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkBreaks from 'remark-breaks';
+import remarkGfm from 'remark-gfm';
 import { init, use } from 'echarts/core';
 import type { ECharts, EChartsCoreOption } from 'echarts/core';
 import {
@@ -11,8 +14,10 @@ import {
   RadarComponent, TitleComponent, TooltipComponent, VisualMapComponent,
 } from 'echarts/components';
 import { SVGRenderer } from 'echarts/renderers';
-import { parseChartBlocks, safeChartOption, type ChartBlock } from './chartBlocks';
-import { parseChatLinks, type ChatLinkSegment } from './chatLinks';
+import { safeChartOption, type ChartBlock } from './chartBlocks';
+import { rehypeIpv6Links, resolveChatLink } from './chatLinks';
+import { rehypeChatCharts } from './chatMarkdownCharts';
+import './chatMarkdown.css';
 
 use([
   BarChart, BoxplotChart, CandlestickChart, EffectScatterChart, FunnelChart, GaugeChart,
@@ -29,7 +34,7 @@ function chartTitle(option: Record<string, unknown>): string {
   return typeof text === 'string' && text.trim() ? text : '图表';
 }
 
-function ChartView({ block }: { block: Extract<ChartBlock, { type: 'chart' }> }) {
+const ChartView = memo(function ChartView({ block }: { block: ChartBlock }) {
   const container = useRef<HTMLDivElement>(null);
   const instance = useRef<ECharts | null>(null);
   const [renderError, setRenderError] = useState(false);
@@ -79,7 +84,7 @@ function ChartView({ block }: { block: Extract<ChartBlock, { type: 'chart' }> })
     </div>}
     <figcaption>{title}</figcaption>
   </figure>;
-}
+}, (previous, next) => previous.block.source === next.block.source);
 
 type MessageContentProps = {
   content: string;
@@ -87,33 +92,47 @@ type MessageContentProps = {
   onWebLink?: (href: string) => void;
 };
 
-function TextBlock({
-  content,
-  onWorkspaceFile,
-  onWebLink,
-}: Omit<MessageContentProps, 'content'> & { content: string }) {
-  const segments = parseChatLinks(content);
-  return <span className="message-text">{segments.map((segment: ChatLinkSegment, index) => {
-    if (segment.type === 'text') return <span key={`text-${index}`}>{segment.value}</span>;
-    if (segment.type === 'workspace-file') {
-      return onWorkspaceFile
-        ? <button className="chat-workspace-link" type="button" key={`file-${index}`} onClick={() => onWorkspaceFile(segment.path)}>{segment.label}</button>
-        : <span key={`file-${index}`}>{segment.label}</span>;
-    }
-    const handleClick = onWebLink ? (event: React.MouseEvent<HTMLAnchorElement>) => {
-      event.preventDefault();
-      onWebLink(segment.href);
-    } : undefined;
-    return <a key={`web-${index}`} href={segment.href} target="_blank" rel="noopener noreferrer" onClick={handleClick}>{segment.label}</a>;
-  })}</span>;
-}
+const LinkActions = createContext<Omit<MessageContentProps, 'content'>>({});
+
+const MarkdownLink: NonNullable<Components['a']> = function MarkdownLink({ href, children, title }) {
+  const { onWorkspaceFile, onWebLink } = useContext(LinkActions);
+  const link = resolveChatLink(href);
+  if (!link) return <>{children}</>;
+  if (link.type === 'workspace-file') {
+    return onWorkspaceFile
+      ? <button className="chat-workspace-link" type="button" title={title} onClick={() => onWorkspaceFile(link.path)}>{children}</button>
+      : <>{children}</>;
+  }
+  return <a href={link.href} title={title} target="_blank" rel="noopener noreferrer" onClick={onWebLink ? (event) => {
+    event.preventDefault();
+    onWebLink(link.href);
+  } : undefined}>{children}</a>;
+};
+
+const markdownComponents: Components = {
+  a: MarkdownLink,
+  img: ({ alt }) => <span className="chat-markdown-image">[图片{alt ? `：${alt}` : ''}]</span>,
+  table: ({ node: _node, ...props }) => <div className="chat-markdown-table"><table {...props}/></div>,
+  pre: ({ node, ...props }) => {
+    const chart = node?.data?.chatChart;
+    return chart ? <ChartView block={chart} key={chart.source}/> : <pre {...props}/>;
+  },
+};
+
+const remarkPlugins = [remarkGfm, remarkBreaks];
+const rehypePlugins = [rehypeChatCharts, rehypeIpv6Links];
+
+const MarkdownBody = memo(function MarkdownBody({ content }: Pick<MessageContentProps, 'content'>) {
+  return <div className="chat-markdown">
+    <ReactMarkdown skipHtml remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={markdownComponents}>
+      {content}
+    </ReactMarkdown>
+  </div>;
+});
 
 export function MessageContent({ content, onWorkspaceFile, onWebLink }: MessageContentProps) {
-  const blocks = useMemo(() => parseChartBlocks(content), [content]);
-  return <>
-    {blocks.map((block, index) => block.type === 'text'
-      ? block.content ? <TextBlock content={block.content} onWorkspaceFile={onWorkspaceFile} onWebLink={onWebLink} key={`text-${index}`}/> : null
-      : <ChartView block={block} key={`chart-${index}-${block.source}`}/>
-    )}
-  </>;
+  const linkActions = useMemo(() => ({ onWorkspaceFile, onWebLink }), [onWorkspaceFile, onWebLink]);
+  return <LinkActions.Provider value={linkActions}>
+    <MarkdownBody content={content}/>
+  </LinkActions.Provider>;
 }

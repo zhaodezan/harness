@@ -86,14 +86,14 @@ def test_workspace_chat_uses_global_memory_without_agent_memory(tmp_path):
         assert client.post('/api/memories', json={'content': 'Atlas project GLOBAL_MEMORY'}).status_code == 201
         assert client.post('/api/memories', json={
             'content': 'Atlas project DEDICATED_MEMORY', 'scope': 'agent', 'agent_id': agent['id'],
-        }).status_code == 201
+        }).status_code == 422
         for agent_id, model_options in [(None, {'model_config_id': model_id}), (agent['id'], {})]:
             session = client.post('/api/sessions', json={'agent_id': agent_id}).json()
             response = client.post(f"/api/sessions/{session['id']}/messages", json={'content': 'Review Atlas project', **model_options})
             assert 'event: done' in response.text, response.text
     workspace, dedicated = (json.dumps(body['messages']) for body in requests)
     assert 'GLOBAL_MEMORY' in workspace and 'DEDICATED_MEMORY' not in workspace
-    assert 'GLOBAL_MEMORY' in dedicated and 'DEDICATED_MEMORY' in dedicated
+    assert 'GLOBAL_MEMORY' in dedicated and 'DEDICATED_MEMORY' not in dedicated
 
 
 def test_workspace_backup_restores_unbound_sessions_and_messages(tmp_path):

@@ -6,6 +6,9 @@ import { KnowledgeModePicker } from '../components/KnowledgeSearchPicker';
 import { availableKnowledgeMode, locatorLabel } from '../knowledgeSearch';
 import type { KnowledgeChoice } from '../knowledgeSearch';
 import { RagReport, RagSuiteEditor } from '../components/RagEvaluation';
+import { EvaluationDatasets } from '../components/EvaluationDatasets';
+import { EvaluationDimensions } from '../components/EvaluationDimensions';
+import { EvaluationTasks } from '../components/EvaluationTasks';
 
 const ROOT = '/evaluations';
 const names: Record<EvaluationKind, string> = { agent: 'Agent 评测', harness: 'Harness 评测', rag: 'RAG 评测' };
@@ -81,6 +84,7 @@ function ResultCard({ result, prompt }: { result: CaseResult; prompt?: string })
 
 export function EvaluationsPage({ agents }: { agents: Agent[] }) {
   const [kind, setKind] = useState<EvaluationKind>('agent');
+  const [management, setManagement] = useState<'dimensions' | 'datasets' | 'tasks' | null>(null);
   const [suites, setSuites] = useState<AgentSuite[]>([]);
   const [suiteId, setSuiteId] = useState('');
   const [draft, setDraft] = useState<SuiteDraft>(emptySuite);
@@ -116,6 +120,7 @@ export function EvaluationsPage({ agents }: { agents: Agent[] }) {
   }, [draft.agent_id]);
 
   useEffect(() => {
+    if (management) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const update = async () => {
@@ -139,7 +144,7 @@ export function EvaluationsPage({ agents }: { agents: Agent[] }) {
     };
     void update();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [kind, runId, refresh]);
+  }, [kind, runId, refresh, management]);
 
   const operation = async (fn: () => Promise<void>) => {
     setBusy(true); setError('');
@@ -168,10 +173,14 @@ export function EvaluationsPage({ agents }: { agents: Agent[] }) {
     <header className="knowledge-page-heading"><div><div className="eyebrow">WORKSPACE EVALUATION</div><h1>评测</h1>
       <p>验证 Agent 的任务表现、Harness 升级后的运行机制，或知识库的检索质量。</p></div></header>
     <nav className="knowledge-tabs" aria-label="评测类别">
-      {(['agent', 'harness', 'rag'] as const).map((item) => <button key={item} className={kind === item ? 'active' : ''} aria-pressed={kind === item} onClick={() => {
-        setKind(item); setRunId(''); setReport(null); setError('');
+      {(['agent', 'harness', 'rag'] as const).map((item) => <button key={item} className={!management && kind === item ? 'active' : ''} aria-pressed={!management && kind === item} onClick={() => {
+        setManagement(null); setKind(item); setRunId(''); setReport(null); setError('');
       }}>{names[item]}</button>)}
+      <button className={management === 'dimensions' ? 'active' : ''} aria-pressed={management === 'dimensions'} onClick={() => setManagement('dimensions')}>测评维度管理</button>
+      <button className={management === 'datasets' ? 'active' : ''} aria-pressed={management === 'datasets'} onClick={() => setManagement('datasets')}>测评集管理</button>
+      <button className={management === 'tasks' ? 'active' : ''} aria-pressed={management === 'tasks'} onClick={() => setManagement('tasks')}>测评任务</button>
     </nav>
+    {management === 'tasks' ? <EvaluationTasks/> : management === 'datasets' ? <EvaluationDatasets/> : management === 'dimensions' ? <EvaluationDimensions/> : <>
     {error && <div className="plugin-message error" role="alert">{error}<button onClick={() => setError('')} aria-label="关闭错误">×</button></div>}
     {active && <p role="status">{names[active.kind]}正在运行：{reportProgress(active.status, active.finished, active.total)}
       {kind !== active.kind && <button className="eval-link" onClick={() => { setKind(active.kind); setRunId(active.id); setReport(null); }}>查看运行</button>}</p>}
@@ -233,5 +242,6 @@ export function EvaluationsPage({ agents }: { agents: Agent[] }) {
         </article>}
       </>}
     </section>
+    </>}
   </section>;
 }

@@ -310,9 +310,13 @@ def create_app(
     application.include_router(map_transfer_router)
     application.include_router(embedding_router)
     if enable_evaluations:
+        from backend.app.routes.evaluation_datasets import router as evaluation_datasets_router
+        from backend.app.routes.evaluation_tasks import router as evaluation_tasks_router
         from backend.app.routes.evaluations import router as evaluations_router
 
         application.include_router(evaluations_router)
+        application.include_router(evaluation_datasets_router)
+        application.include_router(evaluation_tasks_router)
     application.include_router(databases_router)
     application.include_router(scheduled_tasks_router)
     application.include_router(memories_router)

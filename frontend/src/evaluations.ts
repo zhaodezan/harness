@@ -2,6 +2,17 @@ import type { KnowledgeMode, SourceLocator } from './knowledgeSearch';
 import type { RagDocument, RagModeResult, RagSummary } from './ragEvaluation';
 
 export type EvaluationKind = 'agent' | 'harness' | 'rag';
+export type DimensionDraft = { name: string; scenario_type: string; description: string; prompt: string };
+export type EvaluationDimension = DimensionDraft & { id: string };
+
+export function evaluationDimensionRows(dimensions: EvaluationDimension[], scenario: string) {
+  return dimensions.filter((dimension) => !scenario || dimension.scenario_type === scenario)
+    .map((dimension, index) => ({ dimension, number: index + 1 }));
+}
+
+export function serializeDimension({ name, scenario_type, description, prompt }: DimensionDraft): DimensionDraft {
+  return { name: name.trim(), scenario_type: scenario_type.trim(), description: description.trim(), prompt };
+}
 export type RunStatus = 'queued' | 'running' | 'completed' | 'error' | 'cancelled' | 'interrupted';
 export type CaseStatus = 'passed' | 'failed' | 'blocked' | 'error';
 export type Trend = 'new_failure' | 'persistent_failure' | 'fixed';

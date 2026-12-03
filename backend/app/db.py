@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 37
 
 
 def connect_database(database_path: str | Path) -> sqlite3.Connection:
@@ -577,6 +577,60 @@ def initialize_database(database_path: str | Path) -> None:
             if connection.execute("SELECT 1 FROM schema_migrations WHERE version=33").fetchone() is None:
                 initialize_map_schema(connection)
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (33)")
+            connection.commit()
+
+        if 34 not in applied:
+            from backend.app.evaluation.store import migrate_evaluation_dimensions
+
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=34").fetchone() is None:
+                migrate_evaluation_dimensions(connection)
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (34)")
+            connection.commit()
+
+        if 35 not in applied:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=35").fetchone() is None:
+                connection.execute("""CREATE TABLE IF NOT EXISTS evaluation_datasets (
+                    creation_order INTEGER PRIMARY KEY,
+                    id TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    cases_json TEXT NOT NULL
+                )""")
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (35)")
+            connection.commit()
+
+        if 36 not in applied:
+            from backend.app.evaluation.store import migrate_evaluation_tasks
+
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=36").fetchone() is None:
+                migrate_evaluation_tasks(connection)
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (36)")
+            connection.commit()
+
+        if 37 not in applied:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM schema_migrations WHERE version=37").fetchone() is None:
+                connection.execute("DROP INDEX IF EXISTS idx_memories_scope_agent")
+                connection.execute("""CREATE TABLE memories_v37 (
+                    id TEXT PRIMARY KEY,
+                    content TEXT NOT NULL,
+                    scope TEXT NOT NULL CHECK (scope = 'global'),
+                    agent_id TEXT CHECK (agent_id IS NULL),
+                    source TEXT NOT NULL DEFAULT 'user_confirmed',
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )""")
+                connection.execute(
+                    "INSERT INTO memories_v37(id, content, scope, agent_id, source, created_at, updated_at) "
+                    "SELECT id, content, 'global', NULL, source, created_at, updated_at FROM memories "
+                    "WHERE scope = 'global' AND agent_id IS NULL ORDER BY rowid"
+                )
+                connection.execute("DROP TABLE memories")
+                connection.execute("ALTER TABLE memories_v37 RENAME TO memories")
+                connection.execute("CREATE INDEX idx_memories_global_updated ON memories(scope, updated_at DESC)")
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (37)")
             connection.commit()
 
 
